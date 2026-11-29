@@ -2,7 +2,7 @@
   "format": "TFQ3",
   "version": 3,
   "tables_file": "reference/tables/pw_v3_tables.bin",
-  "tables_sha256": "956c7abe5d400f302eaf8a2e9d0da50ee18f90d302de786cf6b2ec4905358bb7",
+  "tables_sha256": "710dd906a124da61a438ae9ae945dbd615b130af228c0cbf61b51b2bdd3b87a0",
   "bit_widths": {
     "3": {
       "bits": 3,

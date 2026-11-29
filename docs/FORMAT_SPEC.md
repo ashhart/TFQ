@@ -15,7 +15,9 @@ Fixed size: **16,384 bytes** (active payload: **10,816 bytes**, zero-padded to 1
 | `0` | 4 | `u32` | `magic` | `0x33565750` (`"PWV3"`) |
 | `4` | 4 | `u32` | `version` | `3` |
 | `8` | 24 | `f32[6]` | `a3, b3, a4, b4, a5, b5` | Affine coset scale/shift hyperparameters (`3b/4b/5b`) |
-| `32` | 32 | `u32[8]` | `pad0` | Reserved (`0`) |
+| `32` | 4 | `u32` | `row_sign_magic` | `0x31535254` (`"TRS1"`), or `0` in tables written before the declaration existed |
+| `36` | 4 | `u32` | `row_sign_encoding` | `1` = `ABSOLUTE`: row signs use the tensor's absolute row index (`r0 + row`) with no chunk restarts; `0` with a zero magic = unmarked |
+| `40` | 24 | `u32[6]` | `pad0` | Reserved (`0`) |
 | `64` | 1,024 | `u32[256]` | `lut3` | 256 packed `half2` 2D centroids (`4` codebooks × `64` entries) |
 | `1088` | 4,096 | `u32[1024]` | `lut4` | 1,024 packed `half2` 2D centroids (`4` codebooks × `256` entries) |
 | `5184` | 4,096 | `u32[1024]` | `lut5` | 1,024 packed `half2` 2D centroids (`1` codebook × `1,024` entries) |
@@ -25,8 +27,9 @@ Fixed size: **16,384 bytes** (active payload: **10,816 bytes**, zero-padded to 1
 | `10816` | 5,568 | `u8[5568]` | `pad1` | Zero padding to `16,384` bytes |
 
 - **Canonical table SHA-256 (`reference/tables/pw_v3_tables.bin`):**
-  `956c7abe5d400f302eaf8a2e9d0da50ee18f90d302de786cf6b2ec4905358bb7`
+  `710dd906a124da61a438ae9ae945dbd615b130af228c0cbf61b51b2bdd3b87a0`
   All Metal and CUDA converters embed and emit this exact canonical codebook by default unless `--tables <path>` is passed explicitly.
+  Since the row-sign declaration, the canonical tables carry `TRS1` + `ABSOLUTE` at bytes 32..39. Every TFQ3 converter writes absolute row signs, and TensorFold refuses unmarked GLM `nonmoe.tffpw` records over 16,384 rows (they may predate the GLM Metal converter's absolute-row fix). A partial or unknown declaration is invalid.
 
 **Validation requirements:**
 - File size `>= 10,816` bytes (canonically `16,384` bytes).

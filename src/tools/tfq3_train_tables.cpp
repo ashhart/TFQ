@@ -256,6 +256,11 @@ int main(int argc, char** argv) {
     PwV3TablesBin v3{};
     PwV4TablesBin v4{};
     build_pwv3_canonical(v3);
+    // Row-sign declaration (bytes 32..39): "TRS1" then encoding 1 = ABSOLUTE. Every TFQ3 converter writes row signs
+    // absolute per tensor (r0 + row, no chunk restarts), and the TensorFold loader refuses large GLM non-MoE records
+    // whose tables do not declare it (TensorFold #5456).
+    v3.pad0[0] = 0x31535254u;
+    v3.pad0[1] = 1u;
     build_pwv4_canonical(v4);
     write_bin(out_v3, &v3, sizeof(v3));
     write_bin(out_v4, &v4, sizeof(v4));

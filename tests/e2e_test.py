@@ -36,7 +36,7 @@ import tfq4_lattice as tfq4_ref
 
 ALIGN_16K = 16384
 
-GOLDEN_PWV3_SHA256 = "956c7abe5d400f302eaf8a2e9d0da50ee18f90d302de786cf6b2ec4905358bb7"
+GOLDEN_PWV3_SHA256 = "710dd906a124da61a438ae9ae945dbd615b130af228c0cbf61b51b2bdd3b87a0"
 GOLDEN_PWV4_SHA256 = "ddf28171bd5ea33e2cddc560b5543f6890f2a179bb6dce7082a66243c04b7405"
 GOLDEN_TFQ3_SHARD_SHA256 = {
     3: "80969bd2cf4f39a0666f13522d5a80c65149e5aa1ff05a34e7c984e77ee197f4",
@@ -1012,6 +1012,9 @@ def test_canonical_tables(tmp: str) -> None:
     pwv3_ref = os.path.join(REPO_ROOT, "reference", "tables", "pw_v3_tables.bin")
     pwv4_ref = os.path.join(REPO_ROOT, "reference", "tables", "pw_v4_e8p_tables.bin")
     assert sha256_file(pwv3_ref) == GOLDEN_PWV3_SHA256, f"pw_v3_tables.bin hash mismatch: {sha256_file(pwv3_ref)}"
+    with open(pwv3_ref, "rb") as f:  # row-sign declaration: "TRS1" + ABSOLUTE (1) at bytes 32..39
+        f.seek(32)
+        assert f.read(8) == b"TRS1\x01\x00\x00\x00", "pw_v3_tables.bin lacks the TRS1/ABSOLUTE row-sign declaration"
     assert sha256_file(pwv4_ref) == GOLDEN_PWV4_SHA256, f"pw_v4_e8p_tables.bin hash mismatch: {sha256_file(pwv4_ref)}"
     trainer = os.path.join(REPO_ROOT, "build", "tfq3-train-tables")
     if os.path.isfile(trainer):

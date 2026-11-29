@@ -131,6 +131,15 @@ static bool inspect_tables(const std::string& path) {
             return false;
         }
     }
+    // Row-sign declaration at bytes 32..39: zero = unmarked (legacy), "TRS1" + 1 = absolute rows per tensor.
+    uint32_t rs[2];
+    std::memcpy(rs, buf + 32, 8);
+    const char* row_signs = (rs[0] == 0u && rs[1] == 0u) ? "unmarked"
+                          : (rs[0] == 0x31535254u && rs[1] == 1u) ? "absolute" : nullptr;
+    if (!row_signs) {
+        fprintf(stderr, "FAIL %s: unknown row-sign declaration (0x%08x, %u)\n", path.c_str(), rs[0], rs[1]);
+        return false;
+    }
     const size_t n_halfs = (10816 - 64) / 2;
     for (size_t i = 0; i < n_halfs; ++i) {
         uint16_t h;
@@ -140,8 +149,8 @@ static bool inspect_tables(const std::string& path) {
             return false;
         }
     }
-    printf("OK   %-42s PWV3 v%u | %llu bytes | 3b(a=%.3f,b=%.3f) 4b(a=%.3f,b=%.3f) 5b(a=%.3f,b=%.3f)\n",
-           path.c_str(), hdr[1], (unsigned long long)sz, ab[0], ab[1], ab[2], ab[3], ab[4], ab[5]);
+    printf("OK   %-42s PWV3 v%u | %llu bytes | 3b(a=%.3f,b=%.3f) 4b(a=%.3f,b=%.3f) 5b(a=%.3f,b=%.3f) | row_signs=%s\n",
+           path.c_str(), hdr[1], (unsigned long long)sz, ab[0], ab[1], ab[2], ab[3], ab[4], ab[5], row_signs);
     return true;
 }
 
