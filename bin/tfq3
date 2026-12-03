@@ -401,6 +401,7 @@ run_convert() {
     local format_opt="${TFQ_DEFAULT_FORMAT:-}"
     local family="auto"
     local profile="4b"
+    local profile_set=0
     local tier_opt=""
     local bits_override=""
     local quality_mode=""
@@ -450,7 +451,7 @@ run_convert() {
             --tier) [ $# -ge 2 ] || die "--tier requires ultra|pro|balanced|compact|micro|nano|max|45|40|35|30|25|20|15"; tier_opt="$2"; shift 2 ;;
             --format) [ $# -ge 2 ] || die "--format requires tfq|tfq5|tfq4|tfq3"; format_opt="$2"; shift 2 ;;
             --family) [ $# -ge 2 ] || die "--family requires a value"; family="$2"; shift 2 ;;
-            --profile) [ $# -ge 2 ] || die "--profile requires a tier (ultra|pro|balanced|compact|micro) or legacy profile (4b|3.5b|3b|5b)"; profile="$2"; shift 2 ;;
+            --profile) [ $# -ge 2 ] || die "--profile requires a tier (ultra|pro|balanced|compact|micro) or legacy profile (4b|3.5b|3b|5b)"; profile="$2"; profile_set=1; shift 2 ;;
             --bits) [ $# -ge 2 ] || die "--bits requires 1.5|2|2.25|2.5|3|3.5|4|4.5|5"; bits_override="$2"; shift 2 ;;
             --quality) [ $# -ge 2 ] || die "--quality requires exact|fast"; quality_mode="$2"; shift 2 ;;
             --eq) [ $# -ge 2 ] || die "--eq requires none|signs|sinkhorn|heq"; eq_mode="$2"; shift 2 ;;
@@ -599,7 +600,7 @@ run_convert() {
     fi
 
     if [ "$family" = "auto" ]; then
-        if [ "$is_tfq5" -eq 1 ] && { [ "$detected_family" = "inkling2" ] || [ "$detected_family" = "glm" ] || [ "$detected_family" = "flashnext" ] || [ "$detected_family" = "ergo" ] || [ -n "$moe_mode" ]; }; then
+        if [ "$is_tfq5" -eq 1 ] && { [ "$detected_family" = "inkling2" ] || [ "$detected_family" = "glm" ] || [ "$detected_family" = "flashnext" ] || [ "$detected_family" = "ergo" ] || [ "$detected_family" = "ernie" ] || [ -n "$moe_mode" ]; }; then
             family="moe"
         elif [ -n "$target_gib" ] || [ -n "$fit_mode" ] || [ -n "$bits_override" ] || [ "$is_tfq4" -eq 1 ] || [ "$is_tfq5" -eq 1 ] || [ "$quantize_vision" -eq 1 ] || [ "$quantize_drafter" -eq 1 ] || [ "$quantize_embed" -eq 1 ]; then
             family="generic"
@@ -608,7 +609,7 @@ run_convert() {
         else
             family="generic"
         fi
-    elif [ "$is_tfq5" -eq 1 ] && { [ "$family" = "inkling2" ] || [ "$family" = "glm" ] || [ "$family" = "flashnext" ] || [ "$family" = "ergo" ]; }; then
+    elif [ "$is_tfq5" -eq 1 ] && { [ "$family" = "inkling2" ] || [ "$family" = "glm" ] || [ "$family" = "flashnext" ] || [ "$family" = "ergo" ] || [ "$family" = "ernie" ]; }; then
         family="moe"
     fi
 
@@ -722,6 +723,17 @@ run_convert() {
             local tfq5_quality="${quality_mode:-exact}"
             local tfq5_eq="${eq_mode:-signs}"
             local tfq5_moe_mode="${moe_mode:-}"
+            if [ "$model_type" = "ernie5_5_moe" ]; then
+                # The MoE converter reads the release's I8 MXFP4 experts as zeros, so only the BF16 checkpoint converts;
+                # its data-free ranking does not read ERNIE's router ([experts, hidden], wider than the latent experts).
+                [ "$fmt_kind" != "fp8" ] || die "ERNIE needs the BF16 checkpoint (e.g. baidu/ERNIE-5.5-Flash-Preview-BF16); ${src_dir} is quantized"
+                [ "$profile_set" -eq 0 ] || [ -n "$tier_opt" ] || die "--profile ${profile} is a TFQ3 width for ERNIE: use --tier or --bits for TFQ, or --format tfq3"
+                if [ -z "$tfq5_moe_mode" ]; then
+                    tfq5_moe_mode="uniform"
+                elif [ "$tfq5_moe_mode" != "uniform" ] && [ -z "$trace_file" ]; then
+                    die "--moe-mode ${tfq5_moe_mode} needs --trace for ERNIE: the data-free expert ranking does not read its router"
+                fi
+            fi
             if [ -z "$tfq5_moe_mode" ]; then
                 if [ -n "$bits_override" ]; then
                     tfq5_moe_mode="uniform"
@@ -889,7 +901,7 @@ run_convert() {
 
     if [ "$DRY_RUN" -eq 0 ]; then
         echo ""
-        if [ "$family" = "ernie" ]; then
+        if [ "$family" = "ernie" ] || { [ "$family" = "moe" ] && [ "$model_type" = "ernie5_5_moe" ]; }; then
             echo "${fmt_tag} routed experts ready: ${out_dir}"
             echo "Every other tensor stays in the source checkpoint."
         else

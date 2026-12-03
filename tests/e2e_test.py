@@ -343,12 +343,25 @@ def test_cli_ernie(tfq3_cli: str, tmp: str) -> None:
     cfg = {"model_type": "ernie5_5_moe", "num_hidden_layers": 43}
     with open(os.path.join(src, "config.json"), "w", encoding="utf-8") as f:
         json.dump(cfg, f)
-    for name in ("tfq3-ernie-convert-cuda", "tfq3-inspect"):
+    for name in ("tfq3-ernie-convert-cuda", "tfq3-inspect", "tfq5-moe-convert", "tfq5-moe-convert-cuda"):
         p = os.path.join(lib, name)
         with open(p, "w", encoding="utf-8") as f:
             f.write("#!/bin/sh\nexit 0\n")
         os.chmod(p, 0o755)
     env = dict(os.environ, TFQ3_LIB_DIR=lib)
+    # TFQ (`tfq`): the MoE converter, uniform unless a routing trace ranks the experts
+    tfq_cli = os.path.join(os.path.dirname(tfq3_cli), "tfq")
+    for args in ([], ["--family", "ernie"]):
+        out = run([tfq_cli, src, *args, "--dry-run"], env=env).stdout
+        assert "family:   moe" in out and "tfq5-moe-convert" in out and "--bits 2.5 --mode uniform" in out, out
+    assert "--bits 4.0 --mode uniform" in run([tfq_cli, src, "--tier", "pro", "--dry-run"], env=env).stdout
+    err = run([tfq_cli, src, "--family", "ernie", "--profile", "3b", "--dry-run"], expect_ok=False, env=env).stderr
+    assert "TFQ3 width" in err, err
+    err = run([tfq_cli, src, "--moe-mode", "heat43525", "--dry-run"], expect_ok=False, env=env).stderr
+    assert "needs --trace" in err, err
+    trace = os.path.join(tmp, "ernie_trace.txt")
+    out = run([tfq_cli, src, "--moe-mode", "heat43525", "--trace", trace, "--dry-run"], env=env).stdout
+    assert "--mode heat43525" in out and "--trace" in out, out
     if platform.system() == "Darwin":
         run([tfq3_cli, src, "--dry-run"], expect_ok=False, env=env)
         print("PASS CLI ERNIE (refused on Metal)")
@@ -356,13 +369,16 @@ def test_cli_ernie(tfq3_cli: str, tmp: str) -> None:
     out = run([tfq3_cli, src, "--dry-run"], env=env).stdout
     assert "family:   ernie" in out and "--layers 1 42 --bits 4" in out, out
     assert "--layers 1 42 --bits 3" in run([tfq3_cli, src, "--profile", "3b", "--dry-run"], env=env).stdout
+    assert "--layers 1 42 --bits 3" in run([tfq_cli, src, "--format", "tfq3", "--profile", "3b", "--dry-run"], env=env).stdout
     run([tfq3_cli, src, "--profile", "3.5b", "--dry-run"], expect_ok=False, env=env)
     run([tfq3_cli, src, "--family", "ernie", "--bits", "4", "--dry-run"], expect_ok=False, env=env)
     cfg["quantization_config"] = {"quant_method": "fp8", "expert_dtype": "mxfp4"}
     with open(os.path.join(src, "config.json"), "w", encoding="utf-8") as f:
         json.dump(cfg, f)
     run([tfq3_cli, src, "--dry-run"], expect_ok=False, env=env)
-    print("PASS CLI ERNIE (detection, --profile widths, BF16-only and --bits refusals)")
+    err = run([tfq_cli, src, "--dry-run"], expect_ok=False, env=env).stderr
+    assert "needs the BF16 checkpoint" in err, err
+    print("PASS CLI ERNIE (detection, --profile widths, TFQ MoE route, BF16-only, --bits and heat-without-trace refusals)")
 
 
 def test_cli_glm_bf16(tfq3_cli: str, tmp: str) -> None:
