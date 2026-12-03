@@ -54,10 +54,10 @@
 #include <cmath>
 #include <cstdint>
 
-static constexpr uint32_t TFQ6_DEV_M0[4] = {
+__device__ static constexpr uint32_t TFQ6_DEV_M0[4] = {
     0x6A09E667u, 0xBB67AE85u, 0x3C6EF373u, 0xA54FF53Bu
 };
-static constexpr uint32_t TFQ6_DEV_M1[4] = {
+__device__ static constexpr uint32_t TFQ6_DEV_M1[4] = {
     0x510E527Fu, 0x9B05688Du, 0x1F83D9ABu, 0x5BE0CD19u
 };
 static constexpr uint32_t TFQ6_DEV_SEED = 0x9E375A5Au;
