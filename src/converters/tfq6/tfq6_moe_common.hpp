@@ -311,6 +311,7 @@ struct MoeLayerDesc {
     std::string stack_sub;
     std::string proj_g = "gate_proj", proj_u = "up_proj", proj_d = "down_proj";
     std::string shared_pfx;
+    std::string sh_g = "gate_proj", sh_u = "up_proj", sh_d = "down_proj";
     std::string fmt_tag;
     int n_experts = 0;
     uint32_t H = 0, I = 0;
@@ -349,21 +350,25 @@ static inline bool detect_moe_layer(MoeShardCache& cache, int lyr, MoeLayerDesc&
         "model.llm.layers",
         "model.language_model.layers",
         "model.layers",
-        "language_model.model.layers"
+        "language_model.model.layers",
+        "layers"
     };
-    static const char* kMlpSub[] = {"mlp", "block_sparse_moe"};
+    static const char* kMlpSub[] = {"mlp", "block_sparse_moe", "ffn"};
 
     auto probe_shared = [&](const std::string& mlp_pfx) {
+        static const char* kSh[2][3] = {{"gate_proj", "up_proj", "down_proj"}, {"w1", "w3", "w2"}};
         for (const char* sp : {"shared_experts", "shared_expert"}) {
-            std::string cand = mlp_pfx + "." + sp;
-            if (cache.has_tensor(cand + ".gate_proj.weight") &&
-                cache.has_tensor(cand + ".up_proj.weight") &&
-                cache.has_tensor(cand + ".down_proj.weight")) {
+            for (const auto& tr : kSh) {
+                std::string cand = mlp_pfx + "." + sp;
+                if (!cache.has_tensor(cand + "." + tr[0] + ".weight") ||
+                    !cache.has_tensor(cand + "." + tr[1] + ".weight") ||
+                    !cache.has_tensor(cand + "." + tr[2] + ".weight")) continue;
                 TensorInfo ti;
-                cache.get_tensor(cand + ".gate_proj.weight", &ti);
+                cache.get_tensor(cand + "." + tr[0] + ".weight", &ti);
                 if (ti.shape.size() == 2) {
                     d.has_shared = true;
                     d.shared_pfx = cand;
+                    d.sh_g = tr[0]; d.sh_u = tr[1]; d.sh_d = tr[2];
                     d.shared_I = (uint32_t)ti.shape[0];
                     return;
                 }
@@ -449,6 +454,7 @@ static inline bool detect_moe_layer(MoeShardCache& cache, int lyr, MoeLayerDesc&
                         }
                         d.n_experts = ne;
                         if (tg.dtype == "U8" && cache.has_tensor(mlp_pfx + ".experts.0." + tr.g + ".weight_scale")) d.fmt_tag = "NVFP4";
+                        else if (tg.dtype == "I8" && cache.has_tensor(mlp_pfx + ".experts.0." + tr.g + ".scale")) d.fmt_tag = "MXFP4";
                         else if (tg.dtype == "F8_E4M3") d.fmt_tag = "FP8";
                         else d.fmt_tag = tg.dtype;
                         probe_shared(mlp_pfx);
@@ -489,6 +495,13 @@ static inline bool detect_moe_layer(MoeShardCache& cache, int lyr, MoeLayerDesc&
         }
     }
     return false;
+}
+
+// Block edge of a block-scaled weight: the largest power of two up to 128 whose grid gives n_sc scales
+// along a dim of n elements (128 for DeepSeek-V3 style FP8, 32 for DeepSeek-V4's 32x32 blocks).
+static inline uint32_t scale_block_edge(uint32_t n, uint32_t n_sc) {
+    for (uint32_t b = 128u; b >= 1u; b >>= 1) if ((n + b - 1u) / b == n_sc) return b;
+    return std::max(1u, (n + n_sc - 1u) / std::max(1u, n_sc));
 }
 
 static inline void build_fp8_e4m3_lut(float lut[256]) {
@@ -532,6 +545,24 @@ static inline void unpack_2d_tensor_to_f32(
             }
             return;
         }
+        // DeepSeek-V4: `.scale` holds one E8M0 exponent per block, the block grid read off the scale shape.
+        if (cache.has_tensor(base_no_weight + ".scale")) {
+            TensorInfo si;
+            const uint8_t* sp = cache.get_tensor(base_no_weight + ".scale", &si);
+            if (si.dtype != "F8_E8M0" || si.shape.size() != 2) {
+                fprintf(stderr, "Error: '%s.scale' must be a 2D F8_E8M0 tensor\n", base_no_weight.c_str());
+                std::exit(1);
+            }
+            const uint32_t sc_r = (uint32_t)si.shape[0], sc_c = (uint32_t)si.shape[1];
+            const uint32_t br = scale_block_edge(orig_R, sc_r), bc = scale_block_edge(orig_C, sc_c);
+            for (uint32_t r = 0; r < orig_R; ++r) {
+                const uint8_t* crow = ptr + (size_t)r * orig_C;
+                const uint8_t* srow = sp + (size_t)(r / br) * sc_c;
+                float* dst = &out[(size_t)r * pad_C];
+                for (uint32_t c = 0; c < orig_C; ++c) dst[c] = fp8_lut[crow[c]] * e8m0_to_f32(srow[c / bc]);
+            }
+            return;
+        }
         if (cache.has_tensor(sc_mx_nm)) {
             TensorInfo si;
             const uint8_t* sp = cache.get_tensor(sc_mx_nm, &si);
@@ -572,6 +603,28 @@ static inline void unpack_2d_tensor_to_f32(
                 uint8_t byte = crow[c >> 1];
                 uint32_t nib = (c & 1u) ? (byte >> 4) : (byte & 15u);
                 dst[c] = (e2m1_to_f32(nib) * fp8_lut[srow[c >> 4]]) * outer;
+            }
+        }
+        return;
+    }
+
+    // DeepSeek-V4 MXFP4: I8 bytes hold two e2m1 values along the row (low nibble first), one E8M0 per 32.
+    if (ti.dtype == "I8" && cache.has_tensor(base_no_weight + ".scale")) {
+        TensorInfo si;
+        const uint8_t* sp = cache.get_tensor(base_no_weight + ".scale", &si);
+        if (si.dtype != "F8_E8M0" || ti.shape.size() != 2 || ti.shape[0] != (int64_t)orig_R ||
+            ti.shape[1] * 2 != (int64_t)orig_C || si.shape.size() != 2 || si.shape[1] * 32 != (int64_t)orig_C) {
+            fprintf(stderr, "Error: '%s' is not MXFP4 [%u, %u/2] with an F8_E8M0 scale per 32\n", base_no_weight.c_str(), orig_R, orig_C);
+            std::exit(1);
+        }
+        for (uint32_t r = 0; r < orig_R; ++r) {
+            const uint8_t* crow = ptr + (size_t)r * (orig_C >> 1);
+            const uint8_t* srow = sp + (size_t)r * (orig_C >> 5);
+            float* dst = &out[(size_t)r * pad_C];
+            for (uint32_t c = 0; c < orig_C; ++c) {
+                uint8_t byte = crow[c >> 1];
+                uint32_t nib = (c & 1u) ? (byte >> 4) : (byte & 15u);
+                dst[c] = e2m1_to_f32(nib) * e8m0_to_f32(srow[c >> 5]);
             }
         }
         return;

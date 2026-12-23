@@ -884,6 +884,90 @@ def test_moe_v5_v6_ernie_rank_and_dtype_guard(tmp: str) -> None:
     print("PASS TFQ5+TFQ6 MoE latent-router ranking, weight-energy fallback, and I8 dtype refusal")
 
 
+def test_moe_v6_deepseek_v41_sources(tmp: str) -> None:
+    """DeepSeek V4.1 experts as released: MXFP4 weights (two values a byte, low half first, one scale per 32) and FP8
+    shared experts (one scale per 32 x 32 block). Every value read must equal the one worked out here."""
+    cxx = "clang++" if platform.system() == "Darwin" else "g++"
+    rng = np.random.default_rng(41)
+    e2m1 = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float32)
+    e2m1 = np.concatenate([e2m1, -e2m1])
+    R, C, E = 128, 256, 4
+    items, want = [], {}
+
+    def add(name: str, dt: str, arr: np.ndarray) -> None:
+        items.append((name, dt, arr.shape, arr.tobytes()))
+
+    def add_mxfp4(stem: str, r: int, c: int) -> None:
+        nib = rng.integers(0, 16, size=(r, c), dtype=np.uint8)
+        exp = rng.integers(118, 128, size=(r, c // 32), dtype=np.uint8)
+        add(stem + ".weight", "I8", (nib[:, 0::2] | (nib[:, 1::2] << 4)).astype(np.uint8))
+        add(stem + ".scale", "F8_E8M0", exp)
+        want[stem] = e2m1[nib] * np.repeat(np.ldexp(np.float32(1.0), exp.astype(np.int32) - 127), 32, axis=1)
+
+    def add_fp8(stem: str, r: int, c: int) -> None:
+        code = rng.integers(0, 120, size=(r, c), dtype=np.uint8) | (rng.integers(0, 2, size=(r, c), dtype=np.uint8) << 7)
+        exp = rng.integers(118, 128, size=(r // 32, c // 32), dtype=np.uint8)
+        add(stem + ".weight", "F8_E4M3", code)
+        add(stem + ".scale", "F8_E8M0", exp)
+        s, e, m = code >> 7, ((code >> 3) & 15).astype(np.int32), (code & 7).astype(np.float32)
+        val = np.where(e == 0, np.ldexp(m, -9), np.ldexp(1.0 + m / 8.0, e - 7)) * np.where(s == 1, -1.0, 1.0)
+        want[stem] = val * np.kron(np.ldexp(1.0, exp.astype(np.int32) - 127), np.ones((32, 32)))
+
+    for e in range(E):
+        for pnm, r, c in (("w1", R, C), ("w3", R, C), ("w2", C, R)):
+            add_mxfp4(f"layers.2.ffn.experts.{e}.{pnm}", r, c)
+    for pnm, r, c in (("w1", R, C), ("w3", R, C), ("w2", C, R)):
+        add_fp8(f"layers.2.ffn.shared_experts.{pnm}", r, c)
+    model_dir = os.path.join(tmp, "deepseek_v41")
+    os.makedirs(model_dir, exist_ok=True)
+    header, off = {}, 0
+    for name, dt, shape, data in items:
+        header[name] = {"dtype": dt, "shape": list(shape), "data_offsets": [off, off + len(data)]}
+        off += len(data)
+    hb = json.dumps(header).encode("utf-8")
+    hb += b" " * (-len(hb) % 8)
+    with open(os.path.join(model_dir, "model.safetensors"), "wb") as f:
+        f.write(struct.pack("<Q", len(hb)) + hb + b"".join(i[3] for i in items))
+    src, exe = os.path.join(tmp, "probe_deepseek_v41.cpp"), os.path.join(tmp, "probe_deepseek_v41")
+    with open(src, "w", encoding="utf-8") as f:
+        f.write(
+            f'#include "{os.path.join(REPO_ROOT, "src/converters/tfq6/tfq6_moe_common.hpp")}"\n'
+            '#include <cstdio>\n'
+            'using namespace tfq6_moe;\n'
+            'int main(int, char** argv) {\n'
+            '    MoeShardCache cache;\n'
+            '    cache.init(argv[1]);\n'
+            '    const auto layers = discover_moe_layers(cache);\n'
+            '    MoeLayerDesc d;\n'
+            '    if (layers.size() != 1 || !detect_moe_layer(cache, layers[0], d)) return 3;\n'
+            '    fprintf(stderr, "%d %s E=%d H=%u I=%u shared=%s.%s/%s/%s\\n", layers[0], d.fmt_tag.c_str(), d.n_experts, d.H, d.I,\n'
+            '            d.shared_pfx.c_str(), d.sh_g.c_str(), d.sh_u.c_str(), d.sh_d.c_str());\n'
+            '    float lut[256]; build_fp8_e4m3_lut(lut);\n'
+            '    std::vector<float> w;\n'
+            '    auto put = [&](uint32_t n) { fwrite(w.data(), 4, n, stdout); };\n'
+            '    for (int e = 0; e < d.n_experts; ++e) for (int p = 0; p < 3; ++p) {\n'
+            '        const uint32_t r = p == 2 ? d.H : d.I, c = p == 2 ? d.I : d.H;\n'
+            '        unpack_moe_expert_proj_to_f32(cache, d, e, p, r, c, lut, w); put(r * c);\n'
+            '    }\n'
+            '    const std::string sh[3] = {d.sh_g, d.sh_u, d.sh_d};\n'
+            '    for (int p = 0; p < 3; ++p) {\n'
+            '        const uint32_t r = p == 2 ? d.H : d.shared_I, c = p == 2 ? d.shared_I : d.H;\n'
+            '        unpack_2d_tensor_to_f32(cache, d.shared_pfx + "." + sh[p], r, c, r, c, lut, w); put(r * c);\n'
+            '    }\n'
+            '    return 0;\n'
+            '}\n'
+        )
+    run([cxx, "-O2", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+         "-I", os.path.join(REPO_ROOT, "src/converters/tfq6"), src, "-o", exe])
+    res = subprocess.run([exe, model_dir], capture_output=True)
+    assert res.returncode == 0, res.stderr.decode()
+    assert res.stderr.decode().strip() == f"2 MXFP4 E={E} H={C} I={R} shared=layers.2.ffn.shared_experts.w1/w3/w2", res.stderr.decode()
+    got = np.frombuffer(res.stdout, dtype="<f4")
+    ref = np.concatenate([want[k].astype(np.float32).ravel() for k in want])
+    assert np.array_equal(got, ref), f"{int((got != ref).sum())} of {ref.size} values differ"
+    print(f"PASS DeepSeek V4.1 MXFP4 experts and FP8 shared experts read exactly ({ref.size} values)")
+
+
 def test_planner_shape_whitespace(tmp: str) -> None:
     """The generic planner must parse a Safetensors header with JSON whitespace inside a shape array."""
     cxx = "clang++" if platform.system() == "Darwin" else "g++"
@@ -1582,6 +1666,7 @@ def main() -> None:
         test_canonical_tables(tmp)
         test_moe_datafree_ranking(tmp)
         test_moe_v5_v6_ernie_rank_and_dtype_guard(tmp)
+        test_moe_v6_deepseek_v41_sources(tmp)
         test_flashnext_mlx_vlm_0712(tmp)
         test_planner_shape_whitespace(tmp)
         test_planner_fp8_scales(tmp)

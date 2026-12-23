@@ -1452,7 +1452,7 @@ int main(int argc, char** argv) {
             }
 
             if (d.has_shared && stage != "gu") {
-                static const char* kShSrc[3] = {"gate_proj", "up_proj", "down_proj"};
+                const std::string kShSrc[3] = {d.sh_g, d.sh_u, d.sh_d};
                 const uint32_t pad_SI = ((d.shared_I + 127u) / 128u) * 128u;
                 std::vector<float> W_sh;
                 std::vector<double> H_sh;
@@ -1465,8 +1465,8 @@ int main(int argc, char** argv) {
                         PreparedHessian ph_sh;
                         prepare_rotated_hessian(H_sh, signs_su_H_f32, pad_H, ph_sh, damp_frac);
                         std::vector<float> W_sg, W_su;
-                        unpack_2d_tensor_to_f32(cache, d.shared_pfx + ".gate_proj", d.shared_I, d.H, pad_SI, pad_H, fp8_lut, W_sg);
-                        unpack_2d_tensor_to_f32(cache, d.shared_pfx + ".up_proj",   d.shared_I, d.H, pad_SI, pad_H, fp8_lut, W_su);
+                        unpack_2d_tensor_to_f32(cache, d.shared_pfx + "." + d.sh_g, d.shared_I, d.H, pad_SI, pad_H, fp8_lut, W_sg);
+                        unpack_2d_tensor_to_f32(cache, d.shared_pfx + "." + d.sh_u, d.shared_I, d.H, pad_SI, pad_H, fp8_lut, W_su);
                         auto sp_sg = TensorRateSpec::make_uniform(pad_SI, pad_H, shared_r2);
                         auto sp_su = TensorRateSpec::make_uniform(pad_SI, pad_H, shared_r2);
                         MatrixOut mo_g, mo_u;
