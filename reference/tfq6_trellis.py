@@ -39,7 +39,10 @@ TFQ6_FLAG_HAS_SU = 1 << 0
 TFQ6_FLAG_HAS_SV = 1 << 1
 TFQ6_FLAG_PER_ROWBLK_RATE = 1 << 2
 TFQ6_FLAG_A8_HADAMARD = 1 << 3
-TFQ6_VALID_HDR_FLAGS = TFQ6_FLAG_A8_HADAMARD
+TFQ6_FLAG_KV4 = 1 << 4
+TFQ6_VALID_HDR_FLAGS = TFQ6_FLAG_A8_HADAMARD | TFQ6_FLAG_KV4
+TFQ6_KV4_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+TFQ6_KV4_TIES = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 TFQ6_VALID_META_FLAGS = (
     TFQ6_FLAG_HAS_SU
     | TFQ6_FLAG_HAS_SV
@@ -607,3 +610,41 @@ def tfq6_gemm_a8_ref(
             y_full[br * 128 : (br + 1) * 128] = y_out
         Y[m] = y_full[:orig_R].astype(np.float32)
     return Y
+
+
+def _e4m3(v: np.ndarray) -> np.ndarray:
+    """binary32 values, |v| <= 448, to the nearest E4M3 value (ties to even), as binary32."""
+    a = np.abs(v).astype(np.float32)
+    ulp = np.ldexp(np.float32(1), np.maximum(np.frexp(a)[1] - 1, -6) - 3).astype(np.float32)
+    return np.copysign(np.rint(a / ulp) * ulp, v).astype(np.float32)
+
+
+def _kv_row_scale(x: np.ndarray) -> np.ndarray:
+    """[rows, n] finite BF16 values (as binary32) -> each row's power-of-two scale [rows, 1]."""
+    if not np.isfinite(x).all() or (x.view(np.uint32) & 0xFFFF).any():
+        raise ValueError("KV4 rows hold finite BF16 values")
+    amax = np.abs(x).max(axis=1, keepdims=True)
+    m, e = np.frexp(amax)
+    e = np.where(m == 0.5, e - 1, e)  # ceil(log2(amax))
+    return np.where(amax > 0, np.ldexp(np.float32(1), np.maximum(e - 8, -126)), 1).astype(np.float32)
+
+
+def tfq6_kv4_segment_ref(x: np.ndarray) -> np.ndarray:
+    """Normative KV4 (FLAG_KV4) segment, FORMAT_TFP6.md 5.4: what attention reads back for rows x [rows, n]."""
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    if x.shape[1] % 16:
+        raise ValueError("a KV4 segment's width divides by 16")
+    s = _kv_row_scale(x)
+    z = (x / s).reshape(x.shape[0], -1, 16)
+    b = _e4m3(np.abs(z).max(axis=2, keepdims=True) / np.float32(6))
+    y = np.abs(z / np.where(b > 0, b, 1).astype(np.float32))
+    code = np.searchsorted(np.array(TFQ6_KV4_TIES, np.float32), y, side="right") * (b > 0)
+    mag = np.array(TFQ6_KV4_MAGNITUDES, np.float32)[code]
+    return ((np.where(z < 0, -mag, mag) * b).reshape(x.shape) * s + np.float32(0)).astype(np.float32)
+
+
+def tfq6_kv8_segment_ref(x: np.ndarray) -> np.ndarray:
+    """Normative KV8 segment (rotary and index keys of a FLAG_KV4 pack), FORMAT_TFP6.md 5.4."""
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    s = _kv_row_scale(x)
+    return (_e4m3(x / s) * s + np.float32(0)).astype(np.float32)

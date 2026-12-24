@@ -46,7 +46,7 @@ static void print_usage(FILE* fp) {
         "                         [--rate-plan JSON] [--target-bpw F] [--target-gib F]\n"
         "                         [--mixed-rowblk] [--min-bits 1.5] [--max-bits 6.0]\n"
         "                         [--polish | --no-polish] [--polish-su | --no-polish-su]\n"
-        "                         [--share-su-groups] [--a8]\n"
+        "                         [--share-su-groups] [--a8] [--kv4]\n"
         "                         [--head-bits 0|1.5..6] [--max-shard-gib 3.4]\n"
         "                         [--quantize-embed] [--quantize-vision] [--quantize-drafter]\n"
         "                         [--max-tensors N] [--dry-run]\n");
@@ -79,6 +79,7 @@ int main(int argc, char** argv) {
     int polish_su_opt = -1;
     bool share_su_groups = false;
     bool flag_a8 = false;
+    bool flag_kv4 = false;
     std::string quality = "exact";
     std::string eq_mode = "signs";
     std::string hessian_dir;
@@ -121,6 +122,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-polish-su") polish_su_opt = 0;
         else if (a == "--share-su-groups") share_su_groups = true;
         else if (a == "--a8") flag_a8 = true;
+        else if (a == "--kv4") flag_kv4 = true;
         else if (a == "--quality" && i + 1 < argc) {
             quality = argv[++i];
             if (quality != "exact" && quality != "fast" && quality != "turbo") {
@@ -171,7 +173,7 @@ int main(int argc, char** argv) {
     const bool has_su_sv = (eq_mode != "none");
     const uint32_t qual_mode = (quality == "exact") ? 0u : ((quality == "fast") ? 1u : 2u);
     const uint32_t beam_keep = (qual_mode == 1u) ? 128u : 64u;
-    const uint32_t hdr_flags = flag_a8 ? tfq6::FLAG_A8_HADAMARD : 0u;
+    const uint32_t hdr_flags = (flag_a8 ? tfq6::FLAG_A8_HADAMARD : 0u) | (flag_kv4 ? tfq6::FLAG_KV4 : 0u);
     const uint64_t max_shard_bytes = (uint64_t)std::max(1.0 * (double)(1ULL << 20), max_shard_gib * (double)(1ULL << 30));
 
     tfq_generic::SafetensorsDir st;

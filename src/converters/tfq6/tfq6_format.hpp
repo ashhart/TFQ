@@ -48,7 +48,8 @@ static constexpr uint32_t FLAG_HAS_SU          = 1u << 0;
 static constexpr uint32_t FLAG_HAS_SV          = 1u << 1;
 static constexpr uint32_t FLAG_PER_ROWBLK_RATE = 1u << 2;
 static constexpr uint32_t FLAG_A8_HADAMARD     = 1u << 3;
-static constexpr uint32_t VALID_HDR_FLAGS_MASK = FLAG_A8_HADAMARD;
+static constexpr uint32_t FLAG_KV4             = 1u << 4; // header only: FORMAT_TFP6.md 5.4
+static constexpr uint32_t VALID_HDR_FLAGS_MASK = FLAG_A8_HADAMARD | FLAG_KV4;
 static constexpr uint32_t VALID_META_FLAGS_MASK =
     FLAG_HAS_SU | FLAG_HAS_SV | FLAG_PER_ROWBLK_RATE | FLAG_A8_HADAMARD;
 static constexpr uint32_t NO_VEC               = 0xFFFFFFFFu;

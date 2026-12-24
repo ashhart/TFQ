@@ -17,7 +17,9 @@ directly from `FORMAT_TFP6.md`, compiles the C99 decoder with strict flags
   4. Normative `A16` (FP16/BF16 unquantized activation) AND `A8` (`FLAG_A8_HADAMARD` INT8
      activation) reference GEMM checking EXACT `max_diff == 0.00e+00` (C99 == Python == EXPECTED.json)
      plus `A16` rotated-domain == explicit `X @ W_dequant^T` identity (`< 1e-5` FP32).
-  5. `--plant-fault`: injects bit, header, checksum, block_meta, fine-bit, multiplier,
+  5. Normative `KV4` (`FLAG_KV4`) attention cache rows: C99 == Python == EXPECTED.json, and the flag
+     leaves a shard's tensors as they are.
+  6. `--plant-fault`: injects bit, header, checksum, block_meta, fine-bit, multiplier,
      scale, and A8 faults into temporary copies and asserts 100% fail loudly.
 """
 from __future__ import annotations
@@ -457,6 +459,34 @@ def build_embedded_spec_vectors() -> Dict[str, Any]:
     }
 
 
+def _kv4_fixture(vectors_dir: Path) -> Dict[str, Any]:
+    """Rows of 128 KV4 + 32 KV8 values: ranges, outliers, exact ties, zero blocks, and BF16's smallest and largest."""
+    rng = np.random.default_rng(0x4B5634)
+    x = rng.standard_normal((16, 160))
+    x[1] *= 1e-3
+    x[2] *= np.exp(3 * rng.standard_normal(160))
+    x[3, ::37] *= 200
+    x[4] = 0
+    x[5, 16:48] = 0
+    x[6] *= 3e38 / np.abs(x[6]).max()
+    x[7] *= 1e-39
+    x[8] = np.tile([6, 5, 3.5, 2.5, 1.75, 1.25, 0.75, 0.25, -6, -5, -3.5, -2.5, -1.75, -1.25, -0.75, -0.25], 10)
+    x[9] = np.ldexp(1.0, rng.integers(-20, 1, 160))
+    x[10, 0], x[10, 1:16] = 256, 2.0 ** -9
+    raw = x.astype("<f4").view("<u4") & 0xFFFF0000
+    raw[11] = np.where(np.arange(160) % 2, 0x7F7F0000, 0x00010000)  # BF16's largest and smallest magnitudes
+    (vectors_dir / "kv4_x_16x160.f32").write_bytes(raw.tobytes())
+    y = _kv4_rows(raw.view("<f4"), 128)
+    return {
+        "x_file": "kv4_x_16x160.f32", "x_sha256": _sha256_bytes(raw.tobytes()), "rows": 16, "kv4_width": 128, "kv8_width": 32,
+        "kv4_xxh64": f"0x{ref.xxh64(y.tobytes()):016x}",
+    }
+
+
+def _kv4_rows(x: np.ndarray, kv4_width: int) -> np.ndarray:
+    return np.hstack([ref.tfq6_kv4_segment_ref(x[:, :kv4_width]), ref.tfq6_kv8_segment_ref(x[:, kv4_width:])]).astype("<f4")
+
+
 def generate_conformance_fixtures(vectors_dir: Path, spec_path: Optional[Path] = None) -> None:
     """Deterministically generate `spec/tfp6_vectors/` binary fixtures, `EXPECTED.json`, and optional FORMAT_TFP6.md vectors."""
     vectors_dir.mkdir(parents=True, exist_ok=True)
@@ -645,6 +675,7 @@ def generate_conformance_fixtures(vectors_dir: Path, spec_path: Optional[Path] =
         "version": ref.FORMAT_VER,
         "shards": shards_expected,
         "gemm_cases": gemm_expected,
+        "kv4_cases": [_kv4_fixture(vectors_dir)],
     }
     exp_path = vectors_dir / "EXPECTED.json"
     exp_path.write_text(json.dumps(expected, indent=2) + "\n", encoding="utf-8")
@@ -783,7 +814,26 @@ def verify_conformance(spec_path: Path, vectors_dir: Path, cc: str) -> None:
                 f"C99 == Python == EXPECTED.json (A16 diff={diff_a16:.2e}, A8 diff={diff_a8:.2e}, A8/A16 cos={c_gemm['a8_vs_a16_cos']:.6f})"
             )
 
-        print("CONFORMANCE PASS: FORMAT_TFP6.md C99 decoder, all 10 rates, A16/A8 GEMM, and spec/tfp6_vectors/ verified (max_diff = 0.00e+00)!")
+        # 4. Verify normative KV4 cache rows, and that FLAG_KV4 changes nothing about a shard's weights
+        for kc in expected["kv4_cases"]:
+            x_path, out_p = vectors_dir / kc["x_file"], tmp / "kv4.f32"
+            assert _sha256_file(x_path) == kc["x_sha256"]
+            X = np.frombuffer(x_path.read_bytes(), dtype="<f4").reshape(kc["rows"], -1)
+            dims = [str(kc[k]) for k in ("rows", "kv4_width", "kv8_width")]
+            c_kv = json.loads(_run_c(c_bin, ["--kv4-ref", str(x_path), *dims, str(out_p)]).stdout)
+            assert out_p.read_bytes() == _kv4_rows(X, kc["kv4_width"]).tobytes(), "KV4 rows: C99 != Python"
+            assert c_kv["kv4_xxh64"] == kc["kv4_xxh64"]
+        flagged = bytearray((vectors_dir / "uniform_rates.tffp6").read_bytes())
+        flagged[12] |= ref.TFQ6_FLAG_KV4
+        flagged_p = tmp / "kv4_flag.tffp6"
+        flagged_p.write_bytes(flagged)
+        c_res = json.loads(_run_c(c_bin, ["--decode-shard", str(flagged_p)]).stdout)
+        assert c_res["hdr_flags"] == ref.TFQ6_FLAG_KV4 == _decode_shard_python(flagged_p)[0]
+        for tc, te in zip(c_res["tensors"], expected["shards"]["uniform_rates.tffp6"]["tensors"]):
+            assert tc["w_f32_xxh64"] == te["w_f32_xxh64"], "FLAG_KV4 changed a decoded weight"
+        print("[PASS] Normative KV4 cache rows C99 == Python == EXPECTED.json; FLAG_KV4 leaves decoded weights unchanged")
+
+        print("CONFORMANCE PASS: FORMAT_TFP6.md C99 decoder, all 10 rates, A16/A8 GEMM, KV4 rows, and spec/tfp6_vectors/ verified (max_diff = 0.00e+00)!")
 
 
 def verify_plant_faults(spec_path: Path, vectors_dir: Path, cc: str) -> None:
@@ -827,9 +877,9 @@ def verify_plant_faults(spec_path: Path, vectors_dir: Path, cc: str) -> None:
         faults_checked += 1
         print(f"[FAULT CAUGHT #{faults_checked}] 1-bit flip in Tfp6Header version -> rc={r.returncode}: {r.stderr.strip()}")
 
-        # Fault 3: Reserved header flag bit set (bit 4 = 0x10)
+        # Fault 3: Reserved header flag bit set (bit 5 = 0x20)
         hdr_flag_bad = bytearray((vectors_dir / "mixed_susv_a8.tffp6").read_bytes())
-        hdr_flag_bad[12] |= 0x10
+        hdr_flag_bad[12] |= 0x20
         bad_hflag_p = tmp / "bad_hdr_flags.tffp6"
         bad_hflag_p.write_bytes(hdr_flag_bad)
         r = _run_c(c_bin, ["--decode-shard", str(bad_hflag_p)], expect_ok=False)
@@ -928,6 +978,16 @@ def verify_plant_faults(spec_path: Path, vectors_dir: Path, cc: str) -> None:
         assert out_ba8["a8_xxh64"] != gc["a8_xxh64"]    # A8 caught!
         faults_checked += 1
         print(f"[FAULT CAUGHT #{faults_checked}] Planted A8 scale fault (127->126) -> a8_xxh64 changed ({out_ba8['a8_xxh64']} != {gc['a8_xxh64']})")
+
+        # Fault 12: Planted KV4 rounding fault (a tie takes the smaller magnitude in the C99 copy)
+        assert "y >= ties[c]" in c_src
+        c_bad_kv = compile_spec_c_src(c_src.replace("y >= ties[c]", "y > ties[c]", 1), tmp, cc, "tfq6_bad_kv4")
+        kc = expected["kv4_cases"][0]
+        dims = [str(kc[k]) for k in ("rows", "kv4_width", "kv8_width")]
+        out_bkv = json.loads(_run_c(c_bad_kv, ["--kv4-ref", str(vectors_dir / kc["x_file"]), *dims]).stdout)
+        assert out_bkv["kv4_xxh64"] != kc["kv4_xxh64"]
+        faults_checked += 1
+        print(f"[FAULT CAUGHT #{faults_checked}] Planted KV4 tie fault -> kv4_xxh64 changed ({out_bkv['kv4_xxh64']} != {kc['kv4_xxh64']})")
 
         print(f"PLANT-FAULT PASS: all {faults_checked}/{faults_checked} injected faults failed loudly!")
 
