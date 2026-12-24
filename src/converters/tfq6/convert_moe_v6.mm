@@ -66,7 +66,7 @@ static void print_usage(FILE* fp) {
         "                        [--hessian-dir PATH] [--damp 0.01]\n"
         "                        [--stage all|gu|down] [--merge-gu FILE] [--out-shard FILE]\n"
         "                        [--polish | --no-polish] [--polish-su | --no-polish-su]\n"
-        "                        [--share-su-groups] [--a8]\n"
+        "                        [--share-su-groups] [--a8] [--kv4]\n"
         "                        [--threads N] [--max-experts N] [--trace FILE] [--skip-existing]\n");
 }
 
@@ -175,6 +175,7 @@ int main(int argc, char** argv) {
         int polish_su_opt = -1;
         bool share_su_groups = false;
         bool flag_a8 = false;
+        bool flag_kv4 = false;
         int l_start = -1, l_end = -1;
         int max_experts = 0;
         int num_threads = 0;
@@ -235,6 +236,7 @@ int main(int argc, char** argv) {
             else if (a == "--no-polish-su") polish_su_opt = 0;
             else if (a == "--share-su-groups") share_su_groups = true;
             else if (a == "--a8") flag_a8 = true;
+            else if (a == "--kv4") flag_kv4 = true;
             else if (a == "--max-experts" && i + 1 < argc) max_experts = atoi(argv[++i]);
             else if (a == "--trace" && i + 1 < argc) trace_path = argv[++i];
             else if (a == "--skip-existing") skip_existing = true;
@@ -249,7 +251,7 @@ int main(int argc, char** argv) {
         const bool has_su_sv = (eq_mode != "none");
         const uint32_t qual_mode = (quality == "exact") ? 0u : ((quality == "fast") ? 1u : 2u);
         const uint32_t beam_keep = (qual_mode == 1u) ? 128u : 64u;
-        const uint32_t hdr_flags = flag_a8 ? tfq6::FLAG_A8_HADAMARD : 0u;
+        const uint32_t hdr_flags = (flag_a8 ? tfq6::FLAG_A8_HADAMARD : 0u) | (flag_kv4 ? tfq6::FLAG_KV4 : 0u);
         const bool do_polish = (polish_opt == 1) || (polish_opt == -1 && (eq_mode == "sinkhorn" || eq_mode == "heq" || hstore.loaded));
 
         if (num_threads <= 0) {
