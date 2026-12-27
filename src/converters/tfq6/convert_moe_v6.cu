@@ -6,7 +6,7 @@
 // checkpoints and emits self-contained TFP6 v6 shards (`moe_L{ll}.tffp6`, zero LUT!):
 //   - All 10 canonical 0.5 bpw rates (`1.5..6.0 bpw`, exact zero-centered int8)
 //   - All 3 quality modes on unified L=18 wire ABI:
-//       --quality exact (262,144-state strength-reduced Viterbi in <= 18 KiB LDS)
+//       --quality exact (262,144-state strength-reduced Viterbi in <= 20 KiB LDS)
 //       --quality fast  (OP128 1-pass wide-beam)
 //       --quality turbo (OP64 ultra-fast wide-beam)
 //   - Per-expert Hessian Block-16 Backward LDLQ-H + h_col weighting (`--hessian-dir`)

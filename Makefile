@@ -241,10 +241,10 @@ $(BUILD)/tfq5-convert-cuda: src/converters/tfq/convert.cu src/converters/tfq/tfq
 $(BUILD)/tfq5-moe-convert-cuda: src/converters/tfq/convert_moe.cu src/converters/tfq/tfq5_moe_common.hpp src/converters/tfq/tfq5_common.hpp src/converters/tfq/tfq5_conv_kernels.cuh src/converters/tfq/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
 	$(NVCC) $(NVCC_ENC_FLAGS) -Xcompiler -ffp-contract=off -Xcompiler -pthread $(CUDA_BLAS_CFLAGS) $< -o $@ $(CUDA_BLAS_LIBS)
 
-$(BUILD)/tfq6-convert-cuda: src/converters/tfq6/convert_v6.cu src/converters/tfq6/tfq6_common.hpp src/converters/tfq6/tfq6_conv_kernels.cuh src/converters/tfq6/tfq6_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+$(BUILD)/tfq6-convert-cuda: src/converters/tfq6/convert_v6.cu src/converters/tfq6/tfq6_common.hpp src/converters/tfq6/tfq6_conv_kernels.cuh src/converters/tfq6/tfq6_topk.hpp src/converters/tfq6/tfq6_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
 	$(NVCC) $(NVCC_ENC_FLAGS) -Xcompiler -ffp-contract=off $(CUDA_BLAS_CFLAGS) $< -o $@ $(CUDA_BLAS_LIBS)
 
-$(BUILD)/tfq6-moe-convert-cuda: src/converters/tfq6/convert_moe_v6.cu src/converters/tfq6/tfq6_moe_common.hpp src/converters/tfq6/tfq6_common.hpp src/converters/tfq6/tfq6_conv_kernels.cuh src/converters/tfq6/tfq6_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+$(BUILD)/tfq6-moe-convert-cuda: src/converters/tfq6/convert_moe_v6.cu src/converters/tfq6/tfq6_moe_common.hpp src/converters/tfq6/tfq6_common.hpp src/converters/tfq6/tfq6_conv_kernels.cuh src/converters/tfq6/tfq6_topk.hpp src/converters/tfq6/tfq6_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
 	$(NVCC) $(NVCC_ENC_FLAGS) -Xcompiler -ffp-contract=off -Xcompiler -pthread $(CUDA_BLAS_CFLAGS) $< -o $@ $(CUDA_BLAS_LIBS)
 
 $(BUILD)/tfq3-qwen27-convert-cuda: src/converters/qwen27/convert.cu src/converters/cuda_encode_common.cuh $(METAL_ENC_HDRS) | $(BUILD)
@@ -283,10 +283,10 @@ $(BUILD)/tfq5-convert-hip: src/converters/tfq/convert.cu src/converters/tfq/tfq5
 $(BUILD)/tfq5-moe-convert-hip: src/converters/tfq/convert_moe.cu src/converters/tfq/tfq5_moe_common.hpp src/converters/tfq/tfq5_common.hpp src/converters/tfq/tfq5_rocblas.hpp src/converters/tfq/tfq5_conv_kernels.cuh src/converters/tfq/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
 	$(HIPCC) $(HIP_ENC_FLAGS) -pthread $(HIP_BLAS_CFLAGS) -x hip $< -o $@ $(HIP_BLAS_LIBS)
 
-$(BUILD)/tfq6-convert-hip: src/converters/tfq6/convert_v6.cu src/converters/tfq6/tfq6_common.hpp src/converters/tfq/tfq5_rocblas.hpp src/converters/tfq6/tfq6_conv_kernels.cuh src/converters/tfq6/tfq6_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+$(BUILD)/tfq6-convert-hip: src/converters/tfq6/convert_v6.cu src/converters/tfq6/tfq6_common.hpp src/converters/tfq/tfq5_rocblas.hpp src/converters/tfq6/tfq6_conv_kernels.cuh src/converters/tfq6/tfq6_topk.hpp src/converters/tfq6/tfq6_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
 	$(HIPCC) $(HIP_ENC_FLAGS) -pthread $(HIP_BLAS_CFLAGS) -x hip $< -o $@ $(HIP_BLAS_LIBS)
 
-$(BUILD)/tfq6-moe-convert-hip: src/converters/tfq6/convert_moe_v6.cu src/converters/tfq6/tfq6_moe_common.hpp src/converters/tfq6/tfq6_common.hpp src/converters/tfq/tfq5_rocblas.hpp src/converters/tfq6/tfq6_conv_kernels.cuh src/converters/tfq6/tfq6_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+$(BUILD)/tfq6-moe-convert-hip: src/converters/tfq6/convert_moe_v6.cu src/converters/tfq6/tfq6_moe_common.hpp src/converters/tfq6/tfq6_common.hpp src/converters/tfq/tfq5_rocblas.hpp src/converters/tfq6/tfq6_conv_kernels.cuh src/converters/tfq6/tfq6_topk.hpp src/converters/tfq6/tfq6_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
 	$(HIPCC) $(HIP_ENC_FLAGS) -pthread $(HIP_BLAS_CFLAGS) -x hip $< -o $@ $(HIP_BLAS_LIBS)
 
 $(BUILD)/libtfq6_dequant_hip.so: src/converters/tfq6/tfq6_dequant_hip.cu | $(BUILD)
@@ -301,6 +301,7 @@ test-hip: hip
 test: all
 	@python3 reference/tfq3_reference.py --self-test
 	@python3 reference/tfq4_lattice.py --self-test
+	@$(CXX) -std=c++17 -O2 -Wall -Wextra tests/tfq6_topk.cpp -o $(BUILD)/tfq6-topk-test && $(BUILD)/tfq6-topk-test
 	@python3 tests/vectors_test.py
 	@python3 tests/e2e_test.py
 	@python3 tests/inkling2_test.py
