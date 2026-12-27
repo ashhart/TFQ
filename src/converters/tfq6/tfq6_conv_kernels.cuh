@@ -9,10 +9,10 @@
 //   HIP:  -x hip -O3 -std=c++17 --offload-arch=gfx942 -ffp-contract=off -fno-fast-math
 //
 // Zero-LUT pure-ALU decorrelated IH-4 Gaussian trellis (L=18, open-start):
-//   - tfq6_vit18_k:  262,144-state exact strength-reduced Viterbi in <= 18 KiB SMEM/LDS
+//   - tfq6_vit18_k:  262,144-state exact strength-reduced Viterbi in <= 20 KiB SMEM/LDS
 //                    (4-way rn-unrolled src reuse, uint8 backpointers, zero inner muls)
 //   - tfq6_beam18_k: 1-pass open-start wide-beam (keep=128 fast / keep=64 turbo)
-//                    with race-free deterministic bitonic_sort_512 on the EXACT same wire ABI
+//                    with a race-free deterministic top-keep merge on the EXACT same wire ABI
 // ============================================================================
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__) || defined(__HIPCC__)
 #define TFQ6_HIP_BACKEND 1
@@ -53,6 +53,7 @@
 #endif
 #include <cmath>
 #include <cstdint>
+#include "tfq6_topk.hpp"
 
 __device__ static constexpr uint32_t TFQ6_DEV_M0[4] = {
     0x6A09E667u, 0xBB67AE85u, 0x3C6EF373u, 0xA54FF53Bu
@@ -188,46 +189,51 @@ __device__ __forceinline__ uint32_t tfq6_dev_ror18_7(uint32_t x) {
     return ((x >> 7u) | (x << 11u)) & TFQ6_DEV_MASK;
 }
 
-__device__ __forceinline__ uint32_t tfq6_ih4_packed_from_AB(uint32_t A, uint32_t B) {
+__device__ __forceinline__ uint32_t tfq6_ih4_sums(uint32_t A, uint32_t B) {
     const uint32_t m = 0x0F0F0F0Fu;
-    uint32_t s = (A & m) + ((A >> 4) & m) + (B & m) + ((B >> 4) & m); // 0..60 per byte
-    return (s + 0x62626262u) ^ 0x80808080u;                           // exact signed int8 in [-30, +30]
+    return (A & m) + ((A >> 4) & m) + (B & m) + ((B >> 4) & m); // 0..60 per byte
 }
 
-template <uint32_t F_BITS, int A_MUL, int B_MUL>
-__device__ __forceinline__ float tfq6_eval_ab_err(
-    uint32_t A, uint32_t B, float4 tgt, float4 hw, float unit_sq
-) {
-    const uint32_t pk = tfq6_ih4_packed_from_AB(A, B);
-    const float c0 = (float)(int8_t)(pk & 0xFFu) * (float)A_MUL;
-    const float c1 = (float)(int8_t)((pk >> 8u) & 0xFFu) * (float)A_MUL;
-    const float c2 = (float)(int8_t)((pk >> 16u) & 0xFFu) * (float)A_MUL;
-    const float c3 = (float)(int8_t)((pk >> 24u) & 0xFFu) * (float)A_MUL;
+__device__ __forceinline__ uint32_t tfq6_ih4_packed_from_AB(uint32_t A, uint32_t B) {
+    return (tfq6_ih4_sums(A, B) + 0x62626262u) ^ 0x80808080u; // exact signed int8 in [-30, +30]
+}
 
-    float d0, d1, d2, d3;
+// With fine bits, each of a step's 4 components takes one of 61 coarse sums, so its cost at the best fine value is
+// computed once per step (threads 0..243) and looked up per candidate: same FP32 operations, same order.
+template <uint32_t F_BITS, int A_MUL, int B_MUL>
+__device__ __forceinline__ void tfq6_fill_costs(float* s_cost, const float* tgt, const float* hw, uint32_t tid) {
+    if (tid >= 4u * 61u) return;
+    constexpr float nF_m1 = (float)((1u << F_BITS) - 1u);
+    constexpr float inv_2b = 0.5f / (float)B_MUL;
+    const uint32_t v = tid / 61u;
+    const float c = (float)((int)(tid % 61u) - 30) * (float)A_MUL;
+    const float f = fminf(fmaxf(rintf((tgt[v] - c) * inv_2b + 0.5f * nF_m1), 0.0f), nF_m1);
+    const float d = (c + (float)B_MUL * (2.0f * f - nF_m1)) - tgt[v];
+    s_cost[tid] = hw[v] * (d * d);
+}
+
+template <uint32_t F_BITS, int A_MUL>
+__device__ __forceinline__ float tfq6_eval_ab_err(
+    uint32_t A, uint32_t B, float4 tgt, float4 hw, const float* s_cost, float unit_sq
+) {
+    float e0, e1, e2, e3;
     if constexpr (F_BITS == 0u) {
-        d0 = c0 - tgt.x;
-        d1 = c1 - tgt.y;
-        d2 = c2 - tgt.z;
-        d3 = c3 - tgt.w;
+        const uint32_t pk = tfq6_ih4_packed_from_AB(A, B);
+        const float d0 = (float)(int8_t)(pk & 0xFFu) * (float)A_MUL - tgt.x;
+        const float d1 = (float)(int8_t)((pk >> 8u) & 0xFFu) * (float)A_MUL - tgt.y;
+        const float d2 = (float)(int8_t)((pk >> 16u) & 0xFFu) * (float)A_MUL - tgt.z;
+        const float d3 = (float)(int8_t)((pk >> 24u) & 0xFFu) * (float)A_MUL - tgt.w;
+        e0 = hw.x * (d0 * d0);
+        e1 = hw.y * (d1 * d1);
+        e2 = hw.z * (d2 * d2);
+        e3 = hw.w * (d3 * d3);
     } else {
-        constexpr float nF_m1 = (float)((1u << F_BITS) - 1u);
-        constexpr float nF_m1_half = 0.5f * nF_m1;
-        constexpr float inv_2b = 0.5f / (float)(B_MUL ? B_MUL : 1);
-        constexpr float bf = (float)B_MUL;
-        const float f0 = fminf(fmaxf(rintf((tgt.x - c0) * inv_2b + nF_m1_half), 0.0f), nF_m1);
-        const float f1 = fminf(fmaxf(rintf((tgt.y - c1) * inv_2b + nF_m1_half), 0.0f), nF_m1);
-        const float f2 = fminf(fmaxf(rintf((tgt.z - c2) * inv_2b + nF_m1_half), 0.0f), nF_m1);
-        const float f3 = fminf(fmaxf(rintf((tgt.w - c3) * inv_2b + nF_m1_half), 0.0f), nF_m1);
-        d0 = (c0 + bf * (2.0f * f0 - nF_m1)) - tgt.x;
-        d1 = (c1 + bf * (2.0f * f1 - nF_m1)) - tgt.y;
-        d2 = (c2 + bf * (2.0f * f2 - nF_m1)) - tgt.z;
-        d3 = (c3 + bf * (2.0f * f3 - nF_m1)) - tgt.w;
+        const uint32_t s4 = tfq6_ih4_sums(A, B);
+        e0 = s_cost[s4 & 0xFFu];
+        e1 = s_cost[61u + ((s4 >> 8u) & 0xFFu)];
+        e2 = s_cost[122u + ((s4 >> 16u) & 0xFFu)];
+        e3 = s_cost[183u + (s4 >> 24u)];
     }
-    const float e0 = hw.x * (d0 * d0);
-    const float e1 = hw.y * (d1 * d1);
-    const float e2 = hw.z * (d2 * d2);
-    const float e3 = hw.w * (d3 * d3);
     return ((e0 + e1) + (e2 + e3)) * unit_sq;
 }
 
@@ -369,7 +375,7 @@ __device__ __forceinline__ void tfq6_finalize_redecode_pack(
 }
 
 // ============================================================================
-// 1. Exact 262,144-State Strength-Reduced Viterbi (L=18, <= 18 KiB SMEM/LDS)
+// 1. Exact 262,144-State Strength-Reduced Viterbi (L=18, <= 20 KiB SMEM/LDS)
 //    4-way rn-unrolled src reuse + uint8 backpointers + zero inner muls/rotates
 // ============================================================================
 template <uint32_t KS_C, uint32_t F_BITS, int A_MUL, int B_MUL>
@@ -404,6 +410,7 @@ void tfq6_vit18_k(
     constexpr uint32_t SH_B = SH_A - 7u;           // 5 or 3
     constexpr uint32_t U_SH = SH_A - KS_C;         // 6 or 2
 
+    __shared__ float  s_cost[F_BITS ? 4u * 61u : 1u];
     __shared__ __half s_M0[R];
     __shared__ __half s_M1[R];
     __shared__ float  s_tgt[256];
@@ -438,6 +445,10 @@ void tfq6_vit18_k(
 
         const uint32_t m0 = TFQ6_DEV_M0[t & 3u];
         const uint32_t m1 = TFQ6_DEV_M1[t & 3u];
+        if constexpr (F_BITS != 0u) {
+            tfq6_fill_costs<F_BITS, A_MUL, B_MUL>(s_cost, s_tgt + base, s_hcol + c0, tid);
+            __syncthreads(); // the barrier ending the step keeps the next fill behind every reader
+        }
         const uint32_t m0_2 = m0 + m0;
         const uint32_t m0_3 = m0_2 + m0;
         const uint32_t b_step = m1 << 11u;
@@ -464,10 +475,10 @@ void tfq6_vit18_k(
                 if (all_finite) {
                     for (uint32_t a = 0u; a < A_CNT; ++a) {
                         const float pc = __half2float(src[(a << U_SH) | rn_hi]);
-                        const float c0v = pc + tfq6_eval_ab_err<F_BITS, A_MUL, B_MUL>(Av,        Bv,           tgt, hw, unit_sq);
-                        const float c1v = pc + tfq6_eval_ab_err<F_BITS, A_MUL, B_MUL>(Av + m0,   Bv + b_step,  tgt, hw, unit_sq);
-                        const float c2v = pc + tfq6_eval_ab_err<F_BITS, A_MUL, B_MUL>(Av + m0_2, Bv + b_step2, tgt, hw, unit_sq);
-                        const float c3v = pc + tfq6_eval_ab_err<F_BITS, A_MUL, B_MUL>(Av + m0_3, Bv + b_step3, tgt, hw, unit_sq);
+                        const float c0v = pc + tfq6_eval_ab_err<F_BITS, A_MUL>(Av,        Bv,           tgt, hw, s_cost, unit_sq);
+                        const float c1v = pc + tfq6_eval_ab_err<F_BITS, A_MUL>(Av + m0,   Bv + b_step,  tgt, hw, s_cost, unit_sq);
+                        const float c2v = pc + tfq6_eval_ab_err<F_BITS, A_MUL>(Av + m0_2, Bv + b_step2, tgt, hw, s_cost, unit_sq);
+                        const float c3v = pc + tfq6_eval_ab_err<F_BITS, A_MUL>(Av + m0_3, Bv + b_step3, tgt, hw, s_cost, unit_sq);
                         if (c0v < b0) { b0 = c0v; a0 = a; }
                         if (c1v < b1) { b1 = c1v; a1 = a; }
                         if (c2v < b2) { b2 = c2v; a2 = a; }
@@ -479,10 +490,10 @@ void tfq6_vit18_k(
                     for (uint32_t a = 0u; a < A_CNT; ++a) {
                         const float pc = __half2float(src[(a << U_SH) | rn_hi]);
                         if (pc < 65000.0f) {
-                            const float c0v = pc + tfq6_eval_ab_err<F_BITS, A_MUL, B_MUL>(Av,        Bv,           tgt, hw, unit_sq);
-                            const float c1v = pc + tfq6_eval_ab_err<F_BITS, A_MUL, B_MUL>(Av + m0,   Bv + b_step,  tgt, hw, unit_sq);
-                            const float c2v = pc + tfq6_eval_ab_err<F_BITS, A_MUL, B_MUL>(Av + m0_2, Bv + b_step2, tgt, hw, unit_sq);
-                            const float c3v = pc + tfq6_eval_ab_err<F_BITS, A_MUL, B_MUL>(Av + m0_3, Bv + b_step3, tgt, hw, unit_sq);
+                            const float c0v = pc + tfq6_eval_ab_err<F_BITS, A_MUL>(Av,        Bv,           tgt, hw, s_cost, unit_sq);
+                            const float c1v = pc + tfq6_eval_ab_err<F_BITS, A_MUL>(Av + m0,   Bv + b_step,  tgt, hw, s_cost, unit_sq);
+                            const float c2v = pc + tfq6_eval_ab_err<F_BITS, A_MUL>(Av + m0_2, Bv + b_step2, tgt, hw, s_cost, unit_sq);
+                            const float c3v = pc + tfq6_eval_ab_err<F_BITS, A_MUL>(Av + m0_3, Bv + b_step3, tgt, hw, s_cost, unit_sq);
                             if (c0v < b0) { b0 = c0v; a0 = a; }
                             if (c1v < b1) { b1 = c1v; a1 = a; }
                             if (c2v < b2) { b2 = c2v; a2 = a; }
@@ -529,10 +540,10 @@ void tfq6_vit18_k(
                 for (uint32_t a = 0u; a < A_CNT; ++a) {
                     const float pc = __half2float(src[(a << U_SH) | rn_hi]);
                     const uint32_t s_base = (a << SH_A) | rn0;
-                    const float c0v = pc + tfq6_eval_ab_err<F_BITS, A_MUL, B_MUL>(Av,        Bv,           tgt, hw, unit_sq);
-                    const float c1v = pc + tfq6_eval_ab_err<F_BITS, A_MUL, B_MUL>(Av + m0,   Bv + b_step,  tgt, hw, unit_sq);
-                    const float c2v = pc + tfq6_eval_ab_err<F_BITS, A_MUL, B_MUL>(Av + m0_2, Bv + b_step2, tgt, hw, unit_sq);
-                    const float c3v = pc + tfq6_eval_ab_err<F_BITS, A_MUL, B_MUL>(Av + m0_3, Bv + b_step3, tgt, hw, unit_sq);
+                    const float c0v = pc + tfq6_eval_ab_err<F_BITS, A_MUL>(Av,        Bv,           tgt, hw, s_cost, unit_sq);
+                    const float c1v = pc + tfq6_eval_ab_err<F_BITS, A_MUL>(Av + m0,   Bv + b_step,  tgt, hw, s_cost, unit_sq);
+                    const float c2v = pc + tfq6_eval_ab_err<F_BITS, A_MUL>(Av + m0_2, Bv + b_step2, tgt, hw, s_cost, unit_sq);
+                    const float c3v = pc + tfq6_eval_ab_err<F_BITS, A_MUL>(Av + m0_3, Bv + b_step3, tgt, hw, s_cost, unit_sq);
                     if (c0v < lb || (c0v == lb && (s_base + 0u) < ls)) { lb = c0v; ls = s_base + 0u; }
                     if (c1v < lb || (c1v == lb && (s_base + 1u) < ls)) { lb = c1v; ls = s_base + 1u; }
                     if (c2v < lb || (c2v == lb && (s_base + 2u) < ls)) { lb = c2v; ls = s_base + 2u; }
@@ -590,37 +601,8 @@ void tfq6_vit18_k(
 
 // ============================================================================
 // 2. Fast 1-Pass Open-Start Wide-Beam (L=18, keep=128 fast / keep=64 turbo)
-//    Same exact TFP6 wire ABI as tfq6_vit18_k! Deterministic bitonic sort.
+//    Same exact TFP6 wire ABI as tfq6_vit18_k! Deterministic bitonic top-keep.
 // ============================================================================
-__device__ __forceinline__ void tfq6_bitonic_sort_512(
-    float* s_err, uint32_t* s_state, uint32_t* s_meta, uint32_t tid
-) {
-    for (uint32_t k = 2u; k <= 512u; k <<= 1) {
-        for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
-            const uint32_t block_idx = tid / j;
-            const uint32_t offset    = tid % j;
-            const uint32_t i   = block_idx * (2u * j) + offset;
-            const uint32_t ixj = i + j;
-            const bool asc = ((i & k) == 0u);
-            const float e1 = s_err[i], e2 = s_err[ixj];
-            const uint32_t st1 = s_state[i], st2 = s_state[ixj];
-            const uint32_t m1  = s_meta[i],  m2  = s_meta[ixj];
-            const bool gt = (e1 > e2) || (e1 == e2 && (st1 > st2 || (st1 == st2 && m1 > m2)));
-            const bool lt = (e1 < e2) || (e1 == e2 && (st1 < st2 || (st1 == st2 && m1 < m2)));
-            if ((asc && gt) || (!asc && lt)) {
-                s_err[i] = e2;    s_err[ixj] = e1;
-                s_state[i] = st2; s_state[ixj] = st1;
-                s_meta[i] = m2;   s_meta[ixj] = m1;
-            }
-            if (j >= 64u || (j == 1u && k >= 64u)) {
-                __syncthreads();
-            } else {
-                TFQ6_SYNCWARP_32();
-            }
-        }
-    }
-}
-
 template <uint32_t KS_C, uint32_t F_BITS, int A_MUL, int B_MUL>
 __global__ __launch_bounds__(256, 2)
 void tfq6_beam18_k(
@@ -646,6 +628,7 @@ void tfq6_beam18_k(
     constexpr uint32_t W_TOT = W_C + (256u * F_BITS) / 32u;
     constexpr uint32_t N_SYM = 1u << KS_C;
 
+    __shared__ float    s_cost[F_BITS ? 4u * 61u : 1u];
     __shared__ float    s_err[512];
     __shared__ uint32_t s_state[512];
     __shared__ uint32_t s_meta[512];
@@ -678,6 +661,10 @@ void tfq6_beam18_k(
         const uint32_t c0 = base & 15u;
         const float4 tgt = make_float4(s_tgt[base], s_tgt[base + 1u], s_tgt[base + 2u], s_tgt[base + 3u]);
         const float4 hw  = make_float4(s_hcol[c0], s_hcol[c0 + 1u], s_hcol[c0 + 2u], s_hcol[c0 + 3u]);
+        if constexpr (F_BITS != 0u) {
+            tfq6_fill_costs<F_BITS, A_MUL, B_MUL>(s_cost, s_tgt + base, s_hcol + c0, tid);
+            __syncthreads(); // the barrier ending the step keeps the next fill behind every reader
+        }
         const uint32_t m0 = TFQ6_DEV_M0[t & 3u];
         const uint32_t m1 = TFQ6_DEV_M1[t & 3u];
 
@@ -688,8 +675,8 @@ void tfq6_beam18_k(
                     const uint32_t p = slot / N_SYM;
                     const uint32_t sym = slot % N_SYM;
                     const uint32_t nx = ((s_cur_st[p] << KS_C) | sym) & TFQ6_DEV_MASK;
-                    const float e = s_cur_err[p] + tfq6_eval_ab_err<F_BITS, A_MUL, B_MUL>(
-                        nx * m0, tfq6_dev_ror18_7(nx) * m1, tgt, hw, unit_sq
+                    const float e = s_cur_err[p] + tfq6_eval_ab_err<F_BITS, A_MUL>(
+                        nx * m0, tfq6_dev_ror18_7(nx) * m1, tgt, hw, s_cost, unit_sq
                     );
                     s_err[slot] = e;
                     s_state[slot] = nx;
@@ -714,8 +701,8 @@ void tfq6_beam18_k(
                 const uint32_t dA = t_per_p * m0;
                 for (uint32_t sym = sub; sym < N_SYM; sym += t_per_p) {
                     const uint32_t nx = px_sh | sym;
-                    const float e = pe + tfq6_eval_ab_err<F_BITS, A_MUL, B_MUL>(
-                        Av, tfq6_dev_ror18_7(nx) * m1, tgt, hw, unit_sq
+                    const float e = pe + tfq6_eval_ab_err<F_BITS, A_MUL>(
+                        Av, tfq6_dev_ror18_7(nx) * m1, tgt, hw, s_cost, unit_sq
                     );
                     if (e < b0_e) {
                         b1_e = b0_e; b1_x = b0_x; b1_m = b0_m;
@@ -730,7 +717,9 @@ void tfq6_beam18_k(
             s_err[tid + 256u] = b1_e; s_state[tid + 256u] = b1_x; s_meta[tid + 256u] = b1_m;
         }
         __syncthreads();
-        tfq6_bitonic_sort_512(s_err, s_state, s_meta, tid);
+        // Only the kept entries need an order, ties by state then meta: the backtrace names parents by rank.
+        if (keep_c <= 64u) tfq6_topk::select<64>(s_err, s_state, s_meta, tid);
+        else tfq6_topk::select<128>(s_err, s_state, s_meta, tid);
 
         const uint32_t next_act = (keep_c < n_cand) ? keep_c : n_cand;
         const float e_min = s_err[0];
