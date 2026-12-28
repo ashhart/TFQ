@@ -856,7 +856,7 @@ static bool inspect_tfp6(const std::string& path, bool verbose, std::unordered_s
     tfq6::Tfp6Header h{};
     if (fread(&h, sizeof(h), 1, f) != 1) { fclose(f); fprintf(stderr, "FAIL %s: short read\n", path.c_str()); return false; }
     if (h.magic != tfq6::MAGIC_TFP6 || h.version != tfq6::FORMAT_VER ||
-        (h.flags & ~tfq6::VALID_HDR_FLAGS_MASK) != 0u ||
+        !tfq6::valid_hdr_flags(h.flags) ||
         (h.off_scales % ALIGN_16K) != 0 || (h.off_su_sv % ALIGN_16K) != 0 ||
         (h.off_weights % ALIGN_16K) != 0 || (sz % ALIGN_16K) != 0) {
         fclose(f);

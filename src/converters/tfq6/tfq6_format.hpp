@@ -48,7 +48,20 @@ static constexpr uint32_t FLAG_HAS_SU          = 1u << 0;
 static constexpr uint32_t FLAG_HAS_SV          = 1u << 1;
 static constexpr uint32_t FLAG_PER_ROWBLK_RATE = 1u << 2;
 static constexpr uint32_t FLAG_A8_HADAMARD     = 1u << 3;
-static constexpr uint32_t VALID_HDR_FLAGS_MASK = FLAG_A8_HADAMARD;
+static constexpr uint32_t FLAG_KV4             = 1u << 4; // header only: FORMAT_TFP6.md 5.4
+static constexpr uint32_t FLAG_KVT             = 1u << 5; // header only, its rate_x2 in bits 8..11: FORMAT_TFP6.md 5.5
+static constexpr uint32_t KV_FLAGS_MASK        = FLAG_KV4 | FLAG_KVT | 0xF00u;
+static constexpr uint32_t VALID_HDR_FLAGS_MASK = FLAG_A8_HADAMARD | KV_FLAGS_MASK;
+// A header names no cache, KV4, or KVT with a rate; the rate bits are 0 without FLAG_KVT.
+static constexpr bool valid_hdr_flags(uint32_t f) {
+    return (f & ~VALID_HDR_FLAGS_MASK) == 0u &&
+        ((f & FLAG_KVT) ? (f & FLAG_KV4) == 0u && ((f >> 8) & 15u) >= 3u && ((f >> 8) & 15u) <= 12u : (f >> 8) == 0u);
+}
+// --kvt BPW as header flags; valid_hdr_flags refuses them when BPW is not one of the ten rates.
+static constexpr uint32_t kvt_flags(double bpw) {
+    const double r2 = 2.0 * bpw;
+    return FLAG_KVT | ((r2 >= 3.0 && r2 <= 12.0 && r2 == (double)(int)r2) ? (uint32_t)(int)r2 << 8 : 0u);
+}
 static constexpr uint32_t VALID_META_FLAGS_MASK =
     FLAG_HAS_SU | FLAG_HAS_SV | FLAG_PER_ROWBLK_RATE | FLAG_A8_HADAMARD;
 static constexpr uint32_t NO_VEC               = 0xFFFFFFFFu;
