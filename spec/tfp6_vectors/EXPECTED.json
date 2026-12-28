@@ -891,7 +891,26 @@
       "rows": 16,
       "kv4_width": 128,
       "kv8_width": 32,
-      "kv4_xxh64": "0x3040d038a3a878ec"
+      "kv4_xxh64": "0x3040d038a3a878ec",
+      "ki8_xxh64": "0x5e7259d2128f151f"
+    }
+  ],
+  "kvt_cases": [
+    {
+      "file": "kvt_r9_8x512.bin",
+      "sha256": "30c03896c2dede2c95fdc9880a58925e852b979e1700e9c5de39aad5dbdc6110",
+      "rate_x2": 9,
+      "rows": 8,
+      "width": 512,
+      "kvt_xxh64": "0xc1535c83b5b76631"
+    },
+    {
+      "file": "kvt_r12_8x512.bin",
+      "sha256": "d146231d1d16bbad10dc0e73a882789be8a2b22729c1a0875a5d5864a04b6699",
+      "rate_x2": 12,
+      "rows": 8,
+      "width": 512,
+      "kvt_xxh64": "0x8e12b8598ad7cdda"
     }
   ]
 }

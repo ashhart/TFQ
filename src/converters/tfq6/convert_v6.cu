@@ -46,7 +46,7 @@ static void print_usage(FILE* fp) {
         "                         [--rate-plan JSON] [--target-bpw F] [--target-gib F]\n"
         "                         [--mixed-rowblk] [--min-bits 1.5] [--max-bits 6.0]\n"
         "                         [--polish | --no-polish] [--polish-su | --no-polish-su]\n"
-        "                         [--share-su-groups] [--a8] [--kv4]\n"
+        "                         [--share-su-groups] [--a8] [--kv4 | --kvt BPW]\n"
         "                         [--head-bits 0|1.5..6] [--max-shard-gib 3.4]\n"
         "                         [--quantize-embed] [--quantize-vision] [--quantize-drafter]\n"
         "                         [--max-tensors N] [--dry-run]\n");
@@ -80,6 +80,7 @@ int main(int argc, char** argv) {
     bool share_su_groups = false;
     bool flag_a8 = false;
     bool flag_kv4 = false;
+    uint32_t flags_kvt = 0u;
     std::string quality = "exact";
     std::string eq_mode = "signs";
     std::string hessian_dir;
@@ -123,6 +124,7 @@ int main(int argc, char** argv) {
         else if (a == "--share-su-groups") share_su_groups = true;
         else if (a == "--a8") flag_a8 = true;
         else if (a == "--kv4") flag_kv4 = true;
+        else if (a == "--kvt" && i + 1 < argc) flags_kvt = tfq6::kvt_flags(atof(argv[++i]));
         else if (a == "--quality" && i + 1 < argc) {
             quality = argv[++i];
             if (quality != "exact" && quality != "fast" && quality != "turbo") {
@@ -173,7 +175,11 @@ int main(int argc, char** argv) {
     const bool has_su_sv = (eq_mode != "none");
     const uint32_t qual_mode = (quality == "exact") ? 0u : ((quality == "fast") ? 1u : 2u);
     const uint32_t beam_keep = (qual_mode == 1u) ? 128u : 64u;
-    const uint32_t hdr_flags = (flag_a8 ? tfq6::FLAG_A8_HADAMARD : 0u) | (flag_kv4 ? tfq6::FLAG_KV4 : 0u);
+    const uint32_t hdr_flags = (flag_a8 ? tfq6::FLAG_A8_HADAMARD : 0u) | (flag_kv4 ? tfq6::FLAG_KV4 : 0u) | flags_kvt;
+    if (!tfq6::valid_hdr_flags(hdr_flags)) {
+        fprintf(stderr, "--kvt takes 1.5 to 6.0 in steps of 0.5, and not with --kv4\n");
+        return 2;
+    }
     const uint64_t max_shard_bytes = (uint64_t)std::max(1.0 * (double)(1ULL << 20), max_shard_gib * (double)(1ULL << 30));
 
     tfq_generic::SafetensorsDir st;

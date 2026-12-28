@@ -40,7 +40,7 @@ TFQ6_FLAG_HAS_SV = 1 << 1
 TFQ6_FLAG_PER_ROWBLK_RATE = 1 << 2
 TFQ6_FLAG_A8_HADAMARD = 1 << 3
 TFQ6_FLAG_KV4 = 1 << 4
-TFQ6_VALID_HDR_FLAGS = TFQ6_FLAG_A8_HADAMARD | TFQ6_FLAG_KV4
+TFQ6_FLAG_KVT = 1 << 5  # its rate_x2 in bits 8..11
 TFQ6_KV4_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 TFQ6_KV4_TIES = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 TFQ6_VALID_META_FLAGS = (
@@ -612,6 +612,14 @@ def tfq6_gemm_a8_ref(
     return Y
 
 
+def valid_hdr_flags(flags: int) -> bool:
+    """A header names no cache, KV4, or KVT with a rate; the rate bits are 0 without FLAG_KVT."""
+    r2 = (flags >> 8) & 15
+    if flags & ~(TFQ6_FLAG_A8_HADAMARD | TFQ6_FLAG_KV4 | TFQ6_FLAG_KVT | 0xF00):
+        return False
+    return 3 <= r2 <= 12 and not flags & TFQ6_FLAG_KV4 if flags & TFQ6_FLAG_KVT else r2 == 0
+
+
 def _e4m3(v: np.ndarray) -> np.ndarray:
     """binary32 values, |v| <= 448, to the nearest E4M3 value (ties to even), as binary32."""
     a = np.abs(v).astype(np.float32)
@@ -648,3 +656,22 @@ def tfq6_kv8_segment_ref(x: np.ndarray) -> np.ndarray:
     x = np.ascontiguousarray(x, dtype=np.float32)
     s = _kv_row_scale(x)
     return (_e4m3(x / s) * s + np.float32(0)).astype(np.float32)
+
+
+def tfq6_ki8_segment_ref(x: np.ndarray) -> np.ndarray:
+    """Normative KI8 segment (rotary and index keys of a FLAG_KVT pack), FORMAT_TFP6.md 5.5."""
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    s = _kv_row_scale(x) * np.float32(2)
+    return (np.clip(np.rint(x / s), -127, 127) * s + np.float32(0)).astype(np.float32)
+
+
+def tfq6_kvt_segment_ref(words: np.ndarray, s: np.ndarray, rate_x2: int) -> np.ndarray:
+    """Normative KVT (FLAG_KVT) segment, FORMAT_TFP6.md 5.5: words [rows, tiles, 4 rate_x2] and scales [rows] as BF16 values, turned."""
+    w_i8 = np.stack([[decode_tile_i8(t, rate_x2).reshape(256) for t in row] for row in words]).reshape(len(words), -1)
+    with np.errstate(over="ignore"):
+        y = w_i8.astype(np.float32) * np.asarray(s, np.float32)[:, None]
+    u = np.ascontiguousarray(y).view(np.uint32).astype(np.uint64)
+    out = ((u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000).astype(np.uint32).view(np.float32)
+    if not np.isfinite(out).all():
+        raise ValueError("a KVT row reads back finite BF16 values")
+    return out + np.float32(0)

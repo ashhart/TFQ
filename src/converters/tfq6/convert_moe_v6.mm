@@ -66,7 +66,7 @@ static void print_usage(FILE* fp) {
         "                        [--hessian-dir PATH] [--damp 0.01]\n"
         "                        [--stage all|gu|down] [--merge-gu FILE] [--out-shard FILE]\n"
         "                        [--polish | --no-polish] [--polish-su | --no-polish-su]\n"
-        "                        [--share-su-groups] [--a8] [--kv4]\n"
+        "                        [--share-su-groups] [--a8] [--kv4 | --kvt BPW]\n"
         "                        [--threads N] [--max-experts N] [--trace FILE] [--skip-existing]\n");
 }
 
@@ -176,6 +176,7 @@ int main(int argc, char** argv) {
         bool share_su_groups = false;
         bool flag_a8 = false;
         bool flag_kv4 = false;
+        uint32_t flags_kvt = 0u;
         int l_start = -1, l_end = -1;
         int max_experts = 0;
         int num_threads = 0;
@@ -237,6 +238,7 @@ int main(int argc, char** argv) {
             else if (a == "--share-su-groups") share_su_groups = true;
             else if (a == "--a8") flag_a8 = true;
             else if (a == "--kv4") flag_kv4 = true;
+            else if (a == "--kvt" && i + 1 < argc) flags_kvt = tfq6::kvt_flags(atof(argv[++i]));
             else if (a == "--max-experts" && i + 1 < argc) max_experts = atoi(argv[++i]);
             else if (a == "--trace" && i + 1 < argc) trace_path = argv[++i];
             else if (a == "--skip-existing") skip_existing = true;
@@ -251,7 +253,11 @@ int main(int argc, char** argv) {
         const bool has_su_sv = (eq_mode != "none");
         const uint32_t qual_mode = (quality == "exact") ? 0u : ((quality == "fast") ? 1u : 2u);
         const uint32_t beam_keep = (qual_mode == 1u) ? 128u : 64u;
-        const uint32_t hdr_flags = (flag_a8 ? tfq6::FLAG_A8_HADAMARD : 0u) | (flag_kv4 ? tfq6::FLAG_KV4 : 0u);
+        const uint32_t hdr_flags = (flag_a8 ? tfq6::FLAG_A8_HADAMARD : 0u) | (flag_kv4 ? tfq6::FLAG_KV4 : 0u) | flags_kvt;
+        if (!tfq6::valid_hdr_flags(hdr_flags)) {
+            fprintf(stderr, "--kvt takes 1.5 to 6.0 in steps of 0.5, and not with --kv4\n");
+            return 2;
+        }
         const bool do_polish = (polish_opt == 1) || (polish_opt == -1 && (eq_mode == "sinkhorn" || eq_mode == "heq" || hstore.loaded));
 
         if (num_threads <= 0) {
@@ -1502,6 +1508,11 @@ int main(int argc, char** argv) {
                 }
             }
 
+            const uint32_t kv = hdr_flags & tfq6::KV_FLAGS_MASK, gu_kv = gu_shard.hdr_flags & tfq6::KV_FLAGS_MASK;
+            if (kv != 0u && gu_kv != 0u && kv != gu_kv) {
+                fprintf(stderr, "--merge-gu FILE names another attention cache\n");
+                return 1;
+            }
             uint32_t eff_hdr_flags = hdr_flags | (gu_shard.hdr_flags & tfq6::VALID_HDR_FLAGS_MASK);
             std::string tmp_path = out_path + ".tmp";
             uint64_t sz = write_tfp6_shard(tmp_path, metas, all_scales, all_su_sv, all_words, all_block_meta, rel_bmeta_offs, eff_hdr_flags);

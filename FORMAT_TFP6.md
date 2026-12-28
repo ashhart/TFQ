@@ -34,6 +34,7 @@ TFQ (`TFP6`) is a single, self-contained, engine-agnostic binary format shared u
 | `FLAG_PER_ROWBLK_RATE` | `0x00000004` (`1 << 2`) | Tensor uses per-128-row-block rates at `block_meta_off` (`rate_x2 == 0`) |
 | `FLAG_A8_HADAMARD` | `0x00000008` (`1 << 3`) | Shard/tensor targets normative `A8` Hadamard INT8 activation execution |
 | `FLAG_KV4` | `0x00000010` (`1 << 4`) | Pack targets the normative 4-bit attention cache rows of §5.4 (header only) |
+| `FLAG_KVT` | `0x00000020` (`1 << 5`) | Pack targets the normative `TFP6`-tile attention cache rows of §5.5 at the rate in bits `8..11` (header only) |
 | `NO_VEC` | `0xFFFFFFFF` | Sentinel offset indicating absence of `su` or `sv` |
 
 ### 2.1 Nothing-Up-My-Sleeve Multipliers
@@ -78,7 +79,7 @@ When no tensor sets `FLAG_PER_ROWBLK_RATE`, `block_meta` is empty and `off_weigh
 | `0` | `4` | `uint32_t` | `magic` | `0x36504654` (`"TFP6"`) |
 | `4` | `4` | `uint32_t` | `version` | `6` |
 | `8` | `4` | `uint32_t` | `num_tensors` | Number of `Tfp6TensorMeta` entries |
-| `12` | `4` | `uint32_t` | `flags` | Bitmask of `FLAG_A8_HADAMARD` (`0x08`) and `FLAG_KV4` (`0x10`); all other bits MUST be `0` |
+| `12` | `4` | `uint32_t` | `flags` | Bitmask of `FLAG_A8_HADAMARD` (`0x08`) and one of `FLAG_KV4` (`0x10`) or `FLAG_KVT` (`0x20`); bits `8..11` = `kvt_rate_x2` (`3..12`) with `FLAG_KVT`, else `0`; all other bits MUST be `0` |
 | `16` | `8` | `uint64_t` | `off_meta` | Byte offset of metadata array (`>= 64`, canonically `64`) |
 | `24` | `8` | `uint64_t` | `off_scales` | Byte offset of `scales` section (`% 16384 == 0`) |
 | `32` | `8` | `uint64_t` | `off_su_sv` | Byte offset of `su_sv` section (`% 16384 == 0`) |
@@ -279,12 +280,35 @@ The values $\hat{x}$ are normative; how an engine packs codes and scales in memo
 
 `KV4` rows follow the FP4 latent cache of [MiaAI-Lab's Full GLM-5.3 recipe](https://github.com/MiaAI-Lab/GLM-5.3-EXL3-3x-DGX-Sparks-TensorFold) (Apache-2.0).
 
+### 5.5 Normative `KVT` (`FLAG_KVT`) Attention Cache Rows (`tfq6_kvt_segment_ref` / `tfq6_ki8_segment_ref`)
+
+When `FLAG_KVT` (`0x20`) is set, the pack targets an attention cache whose latent rows are `TFP6` tiles, at the rate `kvt_rate_x2 ∈ {3..12}` in header flag bits `8..11`. A pack sets `FLAG_KV4` or `FLAG_KVT`, never both. Everything §5.4 says of `FLAG_KV4` holds here, except how a row is stored: which models it is defined for, every shard carrying the same flags, no silent substitution, what a publisher states, and finite `BF16` inputs.
+
+| Latent of 512 values | Bytes a row |
+|---|---|
+| `KVT` at `4.5` bits | `288 + 4`, the size of a `KV4` row |
+| `KVT` at `6.0` bits | `384 + 4` |
+| `KV8` | `512 + 4` |
+| `BF16` | `1,024` |
+
+**Rotary and index keys** are `KI8`: one `int8` code a value and one row scale, the bytes of `KV8`. With $s$ twice the row scale of §5.4 step 1, code $j$ is $\operatorname{clamp}(\operatorname{rint}(x_j / s), -127, +127)$, ties to even, and $\hat{x}_j = \text{code}_j \cdot s$, which is exact in `BF16`. A key's values are of similar size, so even steps lose less than `E4M3`'s.
+
+**The latent's** width $n$ is a power of two and at least `256`. A row is stored as $n / 256$ tiles of §4 at `kvt_rate_x2`, and one finite `binary32` scale $s \ge 0$:
+
+1. **Read:** value $256k + 16r + c$ is $y = \operatorname{BF16}(w_{\text{i8}} \cdot s)$, with $w_{\text{i8}}$ at row $r$, column $c$ of tile $k$. The product is `binary32`, and both roundings are to nearest even. A writer MUST choose $s$ so that every $y$ is finite.
+2. **Turned space:** $y$ stands for the latent turned by the orthonormal Sylvester transform, $\hat{x} = H_n\, y$. $H_n$ is symmetric and its own inverse, so $q \cdot \hat{x} = (H_n q) \cdot y$: an engine turns the query's side, or the weights that read the latent, once, and reads $y$ as it stands.
+3. **Write:** the tiles and $s$ encode $H_n x$. The search is the encoder's own choice, as it is for weights. It MUST depend on that row alone, so that drafted, resumed and batched runs store what a plain run stores.
+
+The values $y$ are normative for given words and scale; how an engine packs them in memory is its own choice.
+
+An encoder needs time to search, so an engine MAY read the newest rows from `BF16` until they are encoded. Which rows it reads that way MUST depend only on their distance from the reading position, so that every way of running a prompt reads the same values.
+
 ---
 
 ## 6. Integrity Verification (`XXH64`) & Mandatory Reader Checks
 
 A compliant `TFP6` reader MUST reject any file violating ANY of:
-1. File truncation, `magic != 0x36504654`, `version != 6`, or unknown header flag bits `(hdr.flags & ~0x18u) != 0`.
+1. File truncation, `magic != 0x36504654`, `version != 6`, unknown header flag bits `(hdr.flags & ~0xF38u) != 0`, `FLAG_KV4` together with `FLAG_KVT`, `FLAG_KVT` without a rate in `3..12`, or a rate without `FLAG_KVT`.
 2. Any of `off_scales`, `off_su_sv`, `off_weights`, or `file_size` not divisible by `16,384`.
 3. Any overlapping sections or 64-bit integer overflow in offset/length calculations.
 4. Empty, unterminated, or duplicate tensor names within a shard.
@@ -329,7 +353,8 @@ The standalone ISO C99 program below is normative and compiles cleanly with `cc 
 #define FLAG_PER_ROWBLK_RATE (1u << 2)
 #define FLAG_A8_HADAMARD     (1u << 3)
 #define FLAG_KV4             (1u << 4)
-#define VALID_HDR_FLAGS      (FLAG_A8_HADAMARD | FLAG_KV4)
+#define FLAG_KVT             (1u << 5) /* its rate_x2 in bits 8..11 */
+#define VALID_HDR_FLAGS      (FLAG_A8_HADAMARD | FLAG_KV4 | FLAG_KVT | 0xF00u)
 #define VALID_META_FLAGS     (FLAG_HAS_SU | FLAG_HAS_SV | FLAG_PER_ROWBLK_RATE | FLAG_A8_HADAMARD)
 #define NO_VEC               0xFFFFFFFFu
 
@@ -513,6 +538,12 @@ static float f16_to_f32(uint16_t h) {
 
 static bool valid_rate_x2(uint32_t r2) {
     return r2 >= 3u && r2 <= 12u;
+}
+
+static bool valid_hdr_flags(uint32_t f) {
+    uint32_t r2 = (f >> 8) & 15u;
+    if ((f & ~VALID_HDR_FLAGS) != 0u) return false;
+    return (f & FLAG_KVT) != 0u ? (f & FLAG_KV4) == 0u && valid_rate_x2(r2) : r2 == 0u;
 }
 
 static uint32_t ror18_7(uint32_t x) {
@@ -755,8 +786,8 @@ static bool tfp6_open_and_validate(const char *path, Tfp6Shard *sh) {
         tfp6_free_shard(sh);
         return false;
     }
-    if ((sh->hdr_flags & ~VALID_HDR_FLAGS) != 0u) {
-        fprintf(stderr, "ERROR: unknown TFP6 header flags=0x%08x\n", sh->hdr_flags);
+    if (!valid_hdr_flags(sh->hdr_flags)) {
+        fprintf(stderr, "ERROR: unknown or contradictory TFP6 header flags=0x%08x\n", sh->hdr_flags);
         tfp6_free_shard(sh);
         return false;
     }
@@ -1319,6 +1350,33 @@ static bool tfq6_kv8_segment_ref(const float *x, uint32_t n, float *out) {
     return true;
 }
 
+/* ---- Normative KVT (FLAG_KVT) Attention Cache Rows ---- */
+static bool tfq6_ki8_segment_ref(const float *x, uint32_t n, float *out) {
+    float s;
+    if (!kv_row_scale(x, n, &s)) return false;
+    s *= 2.0f;
+    for (uint32_t j = 0u; j < n; ++j) out[j] = fminf(fmaxf(rintf(x[j] / s), -127.0f), 127.0f) * s + 0.0f;
+    return true;
+}
+
+static float bf16_rn(float v) { /* binary32 to the nearest BF16 value, ties to even; a zero has no sign */
+    uint32_t u = f32_to_u32(v);
+    return u32_to_f32((u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u) + 0.0f;
+}
+
+static bool tfq6_kvt_segment_ref(const uint32_t *words, uint32_t n, uint32_t rate_x2, float s, float *out) {
+    int8_t w_i8[256];
+    if (n < 256u || (n & (n - 1u)) != 0u || !isfinite(s) || s < 0.0f) return false;
+    for (uint32_t k = 0u; k < n / 256u; ++k) {
+        if (!tfq6_decode_tile_i8(words + (size_t)k * 4u * rate_x2, rate_x2, w_i8, NULL)) return false;
+        for (uint32_t j = 0u; j < 256u; ++j) {
+            out[k * 256u + j] = bf16_rn((float)w_i8[j] * s);
+            if (!isfinite(out[k * 256u + j])) return false;
+        }
+    }
+    return true;
+}
+
 static uint64_t hash_f32_le(const float *arr, size_t n) {
     uint8_t *tmp = (uint8_t *)malloc(n * 4u);
     if (!tmp) return 0ULL;
@@ -1524,6 +1582,39 @@ static int cmd_kv4_ref(const char *x_path, uint32_t rows, uint32_t n4, uint32_t 
     return ok ? 0 : 1;
 }
 
+static int cmd_ki8_ref(const char *x_path, uint32_t rows, uint32_t n, const char *dump) {
+    size_t all = (size_t)rows * n, bytes = 0u;
+    uint8_t *raw = read_entire_file(x_path, &bytes);
+    float *x = (float *)malloc(all * sizeof(float) + 1u);
+    float *y = (float *)malloc(all * sizeof(float) + 1u);
+    bool ok = raw && x && y && bytes == all * 4u;
+    for (size_t i = 0u; ok && i < all; ++i) x[i] = read_f32_le(raw + i * 4u);
+    for (size_t r = 0u; ok && r < rows; ++r) ok = tfq6_ki8_segment_ref(x + r * n, n, y + r * n);
+    if (ok && dump) ok = write_f32_file(dump, y, all);
+    if (ok) printf("{\"rows\":%u,\"ki8_xxh64\":\"0x%016llx\"}\n", rows, (unsigned long long)hash_f32_le(y, all));
+    else fprintf(stderr, "ERROR: KI8 rows: bad size, or a value that is not finite BF16\n");
+    free(raw); free(x); free(y);
+    return ok ? 0 : 1;
+}
+
+static int cmd_kvt_ref(const char *path, uint32_t rate_x2, uint32_t rows, uint32_t n, const char *dump) {
+    size_t w = (size_t)(n / 256u) * 4u * rate_x2, bytes = 0u; /* a row: its tiles' words, then its scale */
+    uint8_t *raw = read_entire_file(path, &bytes);
+    uint32_t *words = (uint32_t *)malloc(w * 4u + 1u);
+    float *y = (float *)malloc((size_t)rows * n * sizeof(float) + 1u);
+    bool ok = raw && words && y && valid_rate_x2(rate_x2) && bytes == rows * (w + 1u) * 4u;
+    for (size_t r = 0u; ok && r < rows; ++r) {
+        const uint8_t *row = raw + r * (w + 1u) * 4u;
+        for (size_t i = 0u; i < w; ++i) words[i] = read_le32(row + i * 4u);
+        ok = tfq6_kvt_segment_ref(words, n, rate_x2, read_f32_le(row + w * 4u), y + r * n);
+    }
+    if (ok && dump) ok = write_f32_file(dump, y, (size_t)rows * n);
+    if (ok) printf("{\"rows\":%u,\"kvt_xxh64\":\"0x%016llx\"}\n", rows, (unsigned long long)hash_f32_le(y, (size_t)rows * n));
+    else fprintf(stderr, "ERROR: KVT rows: bad size, rate or width, or a scale that is negative or reads back a value past BF16\n");
+    free(raw); free(words); free(y);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 4 && strcmp(argv[1], "--decode-tile") == 0) {
         uint32_t rate_x2 = (uint32_t)strtoul(argv[2], NULL, 10);
@@ -1548,13 +1639,23 @@ int main(int argc, char **argv) {
         return cmd_kv4_ref(argv[2], (uint32_t)strtoul(argv[3], NULL, 10), (uint32_t)strtoul(argv[4], NULL, 10),
                            (uint32_t)strtoul(argv[5], NULL, 10), argc >= 7 ? argv[6] : NULL);
     }
+    if (argc >= 6 && strcmp(argv[1], "--kvt-ref") == 0) {
+        return cmd_kvt_ref(argv[2], (uint32_t)strtoul(argv[3], NULL, 10), (uint32_t)strtoul(argv[4], NULL, 10),
+                           (uint32_t)strtoul(argv[5], NULL, 10), argc >= 7 ? argv[6] : NULL);
+    }
+    if (argc >= 5 && strcmp(argv[1], "--ki8-ref") == 0) {
+        return cmd_ki8_ref(argv[2], (uint32_t)strtoul(argv[3], NULL, 10), (uint32_t)strtoul(argv[4], NULL, 10),
+                           argc >= 6 ? argv[5] : NULL);
+    }
     fprintf(stderr,
             "Usage:\n"
             "  %s --decode-tile <rate_x2> <hex_u32_words...>\n"
             "  %s --decode-shard <shard.tffp6> [--dump-dir DIR]\n"
             "  %s --gemm-ref <shard.tffp6> <tensor> <x_f32.bin> <M> [--dump-a16 F] [--dump-a8 F]\n"
-            "  %s --kv4-ref <x_f32.bin> <rows> <kv4_width> <kv8_width> [dump_f32]\n",
-            argv[0], argv[0], argv[0], argv[0]);
+            "  %s --kv4-ref <x_f32.bin> <rows> <kv4_width> <kv8_width> [dump_f32]\n"
+            "  %s --kvt-ref <rows.bin> <rate_x2> <rows> <width> [dump_f32]\n"
+            "  %s --ki8-ref <x_f32.bin> <rows> <width> [dump_f32]\n",
+            argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
     return 2;
 }
 ```
