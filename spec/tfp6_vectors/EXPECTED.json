@@ -878,10 +878,94 @@
       "orig_R": 300,
       "orig_C": 200,
       "a16_xxh64": "0x0279f3f6e8bfc99e",
+      "a16_f16_xxh64": "0xe738c5d2bedf3fa6",
       "a8_xxh64": "0x0463d91384d3e885",
       "a16_l2_f64": 37.17692444871426,
+      "a16_f16_l2_f64": 37.17703199434825,
       "a8_l2_f64": 37.18132345768476,
       "a8_vs_a16_cos": 0.9999842117255171
+    }
+  ],
+  "binary16_rounding": [
+    {
+      "case": "one",
+      "f64_bits": "0x3ff0000000000000",
+      "f16_bits": "0x3c00"
+    },
+    {
+      "case": "tie, down to even",
+      "f64_bits": "0x3ff0020000000000",
+      "f16_bits": "0x3c00"
+    },
+    {
+      "case": "tie, up to even",
+      "f64_bits": "0x3ff0060000000000",
+      "f16_bits": "0x3c02"
+    },
+    {
+      "case": "past a tie by less than binary32 holds",
+      "f64_bits": "0x3ff0020000001000",
+      "f16_bits": "0x3c01"
+    },
+    {
+      "case": "the same, negative",
+      "f64_bits": "0xbff0020000001000",
+      "f16_bits": "0xbc01"
+    },
+    {
+      "case": "carries into the exponent",
+      "f64_bits": "0x3fffff0000000000",
+      "f16_bits": "0x4000"
+    },
+    {
+      "case": "largest finite",
+      "f64_bits": "0x40effc0000000000",
+      "f16_bits": "0x7bff"
+    },
+    {
+      "case": "last below the range's end",
+      "f64_bits": "0x40effdffffffffff",
+      "f16_bits": "0x7bff"
+    },
+    {
+      "case": "the range's end",
+      "f64_bits": "0x40effe0000000000",
+      "f16_bits": "0x7c00"
+    },
+    {
+      "case": "smallest normal",
+      "f64_bits": "0x3f10000000000000",
+      "f16_bits": "0x0400"
+    },
+    {
+      "case": "subnormal up to the smallest normal",
+      "f64_bits": "0x3f0ffe0000000000",
+      "f16_bits": "0x0400"
+    },
+    {
+      "case": "smallest subnormal",
+      "f64_bits": "0x3e70000000000000",
+      "f16_bits": "0x0001"
+    },
+    {
+      "case": "subnormal tie, up to even",
+      "f64_bits": "0x3e78000000000000",
+      "f16_bits": "0x0002"
+    },
+    {
+      "case": "tie with zero",
+      "f64_bits": "0x3e60000000000000",
+      "f16_bits": "0x0000"
+    },
+    {
+      "case": "past the tie with zero",
+      "f64_bits": "0x3e60000000020000",
+      "f16_bits": "0x0001"
+    },
+    {
+      "case": "negative zero",
+      "f64_bits": "0x8000000000000000",
+      "f16_bits": "0x8000"
     }
   ]
 }

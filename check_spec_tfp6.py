@@ -14,11 +14,11 @@ directly from `FORMAT_TFP6.md`, compiles the C99 decoder with strict flags
        - `mixed_susv_a8.tffp6` (per-rowblk all 10 rates + odd nbr zero-pad + su/sv + FLAG_A8_HADAMARD)
        - `moe_sample.tffp6` (3-proj GLM/Inkling + shared `su_off` + shared experts + 2-proj Ergo)
      checking EXACT `max_diff == 0.00e+00` between C99 and Python reference AND `EXPECTED.json`.
-  4. Normative `A16` (FP16/BF16 unquantized activation) AND `A8` (`FLAG_A8_HADAMARD` INT8
-     activation) reference GEMM checking EXACT `max_diff == 0.00e+00` (C99 == Python == EXPECTED.json)
+  4. Normative `A16` (unquantized activation, rotated input unrounded or rounded once to binary16)
+     AND `A8` (`FLAG_A8_HADAMARD` INT8 activation) reference GEMM checking EXACT `max_diff == 0.00e+00` (C99 == Python == EXPECTED.json)
      plus `A16` rotated-domain == explicit `X @ W_dequant^T` identity (`< 1e-5` FP32).
   5. `--plant-fault`: injects bit, header, checksum, block_meta, fine-bit, multiplier,
-     scale, and A8 faults into temporary copies and asserts 100% fail loudly.
+     scale, A8, and binary16 rounding faults into temporary copies and asserts 100% fail loudly.
 """
 from __future__ import annotations
 
@@ -609,6 +609,12 @@ def generate_conformance_fixtures(vectors_dir: Path, spec_path: Optional[Path] =
                 t_b["_rb_rates"], t_b["_rb_offs"],
                 su_fp16=t_b["_su"], sv_fp16=t_b["_sv"],
             ).astype("<f4")
+            Y16h = ref.tfq6_gemm_a16_ref(
+                X_gemm, t_b["_words"], t_b["_scales"],
+                t_b["R"], t_b["C"], t_b["orig_R"], t_b["orig_C"],
+                t_b["_rb_rates"], t_b["_rb_offs"],
+                su_fp16=t_b["_su"], sv_fp16=t_b["_sv"], x_rot_f16=True,
+            ).astype("<f4")
             Y8 = ref.tfq6_gemm_a8_ref(
                 X_gemm, t_b["_words"], t_b["_scales"],
                 t_b["R"], t_b["C"], t_b["orig_R"], t_b["orig_C"],
@@ -619,6 +625,7 @@ def generate_conformance_fixtures(vectors_dir: Path, spec_path: Optional[Path] =
             Y16_explicit = (X_gemm.astype(np.float64) @ t_b["_W"].astype(np.float64).T).astype(np.float32)
             assert float(np.max(np.abs(Y16 - Y16_explicit))) < 1e-5
             l16 = float(math.sqrt(float(np.sum(Y16.astype(np.float64) ** 2))))
+            l16h = float(math.sqrt(float(np.sum(Y16h.astype(np.float64) ** 2))))
             l8 = float(math.sqrt(float(np.sum(Y8.astype(np.float64) ** 2))))
             cos_sim = float(np.sum(Y16.astype(np.float64) * Y8.astype(np.float64)) / (l16 * l8))
             assert cos_sim > 0.999
@@ -632,8 +639,10 @@ def generate_conformance_fixtures(vectors_dir: Path, spec_path: Optional[Path] =
                     "orig_R": 300,
                     "orig_C": 200,
                     "a16_xxh64": f"0x{ref.xxh64(Y16.tobytes()):016x}",
+                    "a16_f16_xxh64": f"0x{ref.xxh64(Y16h.tobytes()):016x}",
                     "a8_xxh64": f"0x{ref.xxh64(Y8.tobytes()):016x}",
                     "a16_l2_f64": l16,
+                    "a16_f16_l2_f64": l16h,
                     "a8_l2_f64": l8,
                     "a8_vs_a16_cos": cos_sim,
                 }
@@ -645,6 +654,7 @@ def generate_conformance_fixtures(vectors_dir: Path, spec_path: Optional[Path] =
         "version": ref.FORMAT_VER,
         "shards": shards_expected,
         "gemm_cases": gemm_expected,
+        "binary16_rounding": build_binary16_rounding_vectors(),
     }
     exp_path = vectors_dir / "EXPECTED.json"
     exp_path.write_text(json.dumps(expected, indent=2) + "\n", encoding="utf-8")
@@ -736,7 +746,12 @@ def verify_conformance(spec_path: Path, vectors_dir: Path, cc: str) -> None:
                 f"verified XXH64 + C99 == Python == EXPECTED.json (max_diff={global_max_diff:.2e})"
             )
 
-        # 3. Verify normative A16 & A8 GEMM reference math with exact 0.00e+00 parity!
+        # 3. Verify the one rounding to binary16 of the FP16-turned A16 product
+        assert expected["binary16_rounding"] == build_binary16_rounding_vectors()
+        assert wrong_binary16_roundings(c_bin, expected["binary16_rounding"]) == []
+        print(f"[PASS] {len(expected['binary16_rounding'])} binary16 rounding vectors (C99 == Python == EXPECTED.json)")
+
+        # 4. Verify normative A16 & A8 GEMM reference math with exact 0.00e+00 parity!
         for gc in expected["gemm_cases"]:
             sh_path = vectors_dir / gc["shard"]
             x_path = vectors_dir / gc["x_file"]
@@ -746,23 +761,30 @@ def verify_conformance(spec_path: Path, vectors_dir: Path, cc: str) -> None:
             tp = next(t for t in py_tensors if t["name"] == gc["tensor"])
 
             out_a16_p = tmp / "y_a16.f32"
+            out_a16h_p = tmp / "y_a16_f16.f32"
             out_a8_p = tmp / "y_a8.f32"
             c_gemm = json.loads(
                 _run_c(
                     c_bin,
                     [
                         "--gemm-ref", str(sh_path), gc["tensor"], str(x_path), str(gc["M"]),
-                        "--dump-a16", str(out_a16_p), "--dump-a8", str(out_a8_p),
+                        "--dump-a16", str(out_a16_p), "--dump-a16-f16", str(out_a16h_p), "--dump-a8", str(out_a8_p),
                     ],
                 ).stdout
             )
             Y16_c = np.frombuffer(out_a16_p.read_bytes(), dtype="<f4").reshape(gc["M"], gc["orig_R"])
+            Y16h_c = np.frombuffer(out_a16h_p.read_bytes(), dtype="<f4").reshape(gc["M"], gc["orig_R"])
             Y8_c = np.frombuffer(out_a8_p.read_bytes(), dtype="<f4").reshape(gc["M"], gc["orig_R"])
 
             Y16_py = ref.tfq6_gemm_a16_ref(
                 X, tp["_words"], tp["_scales"],
                 tp["R"], tp["C"], tp["orig_R"], tp["orig_C"],
                 tp["_rb_rates"], tp["_rb_offs"], su_fp16=tp["_su"], sv_fp16=tp["_sv"],
+            ).astype("<f4")
+            Y16h_py = ref.tfq6_gemm_a16_ref(
+                X, tp["_words"], tp["_scales"],
+                tp["R"], tp["C"], tp["orig_R"], tp["orig_C"],
+                tp["_rb_rates"], tp["_rb_offs"], su_fp16=tp["_su"], sv_fp16=tp["_sv"], x_rot_f16=True,
             ).astype("<f4")
             Y8_py = ref.tfq6_gemm_a8_ref(
                 X, tp["_words"], tp["_scales"],
@@ -771,23 +793,69 @@ def verify_conformance(spec_path: Path, vectors_dir: Path, cc: str) -> None:
             ).astype("<f4")
 
             diff_a16 = float(np.max(np.abs(Y16_c - Y16_py)))
+            diff_a16h = float(np.max(np.abs(Y16h_c - Y16h_py)))
             diff_a8 = float(np.max(np.abs(Y8_c - Y8_py)))
             assert diff_a16 == 0.0, f"A16 GEMM C99 vs Python diff={diff_a16:.3e}"
+            assert diff_a16h == 0.0, f"FP16-turned A16 GEMM C99 vs Python diff={diff_a16h:.3e}"
             assert diff_a8 == 0.0, f"A8 GEMM C99 vs Python diff={diff_a8:.3e}"
+            for Y_c, Y_py, key in ((Y16_c, Y16_py, "a16"), (Y16h_c, Y16h_py, "a16_f16"), (Y8_c, Y8_py, "a8")):
+                assert Y_c.tobytes() == Y_py.tobytes(), f"{key}: C99 and Python differ in a zero's sign"
+                assert math.isclose(c_gemm[f"{key}_l2_f64"], gc[f"{key}_l2_f64"], rel_tol=1e-12)
             assert c_gemm["a16_xxh64"] == gc["a16_xxh64"]
+            assert c_gemm["a16_f16_xxh64"] == gc["a16_f16_xxh64"] != gc["a16_xxh64"]
             assert c_gemm["a8_xxh64"] == gc["a8_xxh64"]
+            past_p = tmp / "x_past_binary16.f32"
+            past_p.write_bytes((X * np.float32(1e6)).tobytes())
+            past = ["--gemm-ref", str(sh_path), gc["tensor"], str(past_p), str(gc["M"])]
+            c_past = json.loads(_run_c(c_bin, past).stdout)
+            assert c_past["a16_f16_xxh64"] is None and c_past["a16_f16_l2_f64"] is None and c_past["a16_l2_f64"] > 0
+            _run_c(c_bin, [*past, "--dump-a16-f16", str(tmp / "none.f32")], expect_ok=False)
             Y16_mat = (X.astype(np.float64) @ tp["_W"].astype(np.float64).T).astype(np.float32)
             assert float(np.max(np.abs(Y16_c - Y16_mat))) < 1e-5
             print(
                 f"[PASS] Normative A16 & A8 GEMM ({gc['shard']}:{gc['tensor']}, M={gc['M']}) "
-                f"C99 == Python == EXPECTED.json (A16 diff={diff_a16:.2e}, A8 diff={diff_a8:.2e}, A8/A16 cos={c_gemm['a8_vs_a16_cos']:.6f})"
+                f"C99 == Python == EXPECTED.json (A16 diff={diff_a16:.2e}, FP16-turned diff={diff_a16h:.2e}, A8 diff={diff_a8:.2e}, A8/A16 cos={c_gemm['a8_vs_a16_cos']:.6f})"
             )
 
         print("CONFORMANCE PASS: FORMAT_TFP6.md C99 decoder, all 10 rates, A16/A8 GEMM, and spec/tfp6_vectors/ verified (max_diff = 0.00e+00)!")
 
 
+def build_binary16_rounding_vectors() -> List[Dict[str, str]]:
+    """binary64 values at the edges of one rounding to binary16 (FORMAT_TFP6.md 5.2.2), and the codes they become."""
+    cases = [
+        ("one", 1.0),
+        ("tie, down to even", 1.0 + 2.0**-11),
+        ("tie, up to even", 1.0 + 3 * 2.0**-11),
+        ("past a tie by less than binary32 holds", 1.0 + 2.0**-11 + 2.0**-40),
+        ("the same, negative", -(1.0 + 2.0**-11 + 2.0**-40)),
+        ("carries into the exponent", 2.0 - 2.0**-12),
+        ("largest finite", 65504.0),
+        ("last below the range's end", 65520.0 - 2.0**-37),
+        ("the range's end", 65520.0),
+        ("smallest normal", 2.0**-14),
+        ("subnormal up to the smallest normal", 2.0**-14 - 2.0**-26),
+        ("smallest subnormal", 2.0**-24),
+        ("subnormal tie, up to even", 3 * 2.0**-25),
+        ("tie with zero", 2.0**-25),
+        ("past the tie with zero", 2.0**-25 + 2.0**-60),
+        ("negative zero", -0.0),
+    ]
+    with np.errstate(over="ignore"):
+        return [
+            {"case": name, "f64_bits": f"0x{np.float64(x).view(np.uint64):016x}", "f16_bits": f"0x{np.float64(x).astype(np.float16).view(np.uint16):04x}"}
+            for name, x in cases
+        ]
+
+
+def wrong_binary16_roundings(c_bin: Path, vectors: List[Dict[str, str]]) -> List[str]:
+    """The vectors whose code the C program's rounding misses."""
+    got = json.loads(_run_c(c_bin, ["--round-f16", *(v["f64_bits"] for v in vectors)]).stdout)
+    assert len(got) == len(vectors)
+    return [v["case"] for v, g in zip(vectors, got) if g != v["f16_bits"]]
+
+
 def verify_plant_faults(spec_path: Path, vectors_dir: Path, cc: str) -> None:
-    """Plant bit, header, checksum, block_meta, fine-bit, multiplier, scale & A8 faults; assert 100% caught."""
+    """Plant bit, header, checksum, block_meta, fine-bit, multiplier, scale, A8 & binary16 rounding faults; assert 100% caught."""
     md_text = spec_path.read_text(encoding="utf-8")
     c_src = _extract_delimited_block(md_text, "<!-- spec-c:begin -->", "<!-- spec-c:end -->")
     spec_vec = json.loads(
@@ -929,6 +997,28 @@ def verify_plant_faults(spec_path: Path, vectors_dir: Path, cc: str) -> None:
         faults_checked += 1
         print(f"[FAULT CAUGHT #{faults_checked}] Planted A8 scale fault (127->126) -> a8_xxh64 changed ({out_ba8['a8_xxh64']} != {gc['a8_xxh64']})")
 
+        # Fault 12: the FP16-turned product's rounding left out
+        c_no_round = compile_spec_c_src(c_src.replace("if (x_rot_f16) {", "if (x_rot_f16 && M == 0u) {", 1), tmp, cc, "tfq6_no_f16_rounding")
+        out_nr = json.loads(
+            _run_c(
+                c_no_round,
+                ["--gemm-ref", str(vectors_dir / gc["shard"]), gc["tensor"], str(vectors_dir / gc["x_file"]), str(gc["M"])],
+            ).stdout
+        )
+        assert out_nr["a16_xxh64"] == gc["a16_xxh64"] == out_nr["a16_f16_xxh64"] != gc["a16_f16_xxh64"]
+        faults_checked += 1
+        print(f"[FAULT CAUGHT #{faults_checked}] Rotated input not rounded to binary16 -> a16_f16_xxh64 changed ({out_nr['a16_f16_xxh64']} != {gc['a16_f16_xxh64']})")
+
+        # Fault 13: that rounding taken twice, through binary32
+        c_twice = compile_spec_c_src(c_src.replace("double a = fabs(x);", "double a = (double)(float)fabs(x);", 1), tmp, cc, "tfq6_f16_rounded_twice")
+        assert wrong_binary16_roundings(c_bin, expected["binary16_rounding"]) == []
+        missed = wrong_binary16_roundings(c_twice, expected["binary16_rounding"])
+        assert missed == [
+            "past a tie by less than binary32 holds", "the same, negative", "last below the range's end", "past the tie with zero",
+        ]
+        faults_checked += 1
+        print(f"[FAULT CAUGHT #{faults_checked}] Rounded twice, through binary32 -> {len(missed)} binary16 rounding vectors changed")
+
         print(f"PLANT-FAULT PASS: all {faults_checked}/{faults_checked} injected faults failed loudly!")
 
 
@@ -947,7 +1037,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument(
         "--plant-fault",
         action="store_true",
-        help="Inject bit/header/checksum/multiplier/A8 faults in temporary copies and assert 100%% caught",
+        help="Inject bit/header/checksum/multiplier/A8/rounding faults in temporary copies and assert 100%% caught",
     )
     ap.add_argument(
         "--generate-fixtures",
