@@ -229,9 +229,9 @@ Equivalently per weight: $w_{\text{i8}} = a \cdot (s - 30) + b \cdot (2f - (2^{f
 | `A16`, FP16-turned | rounded once to `binary16` | §5.2.2 |
 | `A8`, for files with `FLAG_A8_HADAMARD` | quantized to `int8` per 128-element group | §5.3 |
 
-Both `A16` products take floating-point activations, and a file does not choose between them. An engine SHOULD say which product each of its kernels computes, and its error is measured against that product's program. Which of them it serves is the engine's choice, but §5.3 is only for a file that carries `FLAG_A8_HADAMARD`.
+Both `A16` products take floating-point activations, and a file does not choose between them. An engine SHOULD say which product each of its kernels computes, and its error is measured against that product's program.
 
-`FLAG_A8_HADAMARD` names §5.3 as the product a file was made for. It does not change how the weights decode. An engine that serves no INT8 activations MAY run such a file by a product of §5.2, and SHOULD say so.
+**TensorFold's rule is the two `A16` products**, with the rotated input in `binary32` or in `binary16`. It refuses INT8 activations, also where a file carries `FLAG_A8_HADAMARD`. The flag names §5.3 as the product a file was made for and does not change how the weights decode, so the rule there is to open such a file and run it by an `A16` product. Another engine MAY serve `A8`, but only for a file that carries the flag.
 
 ### 5.1 Matrix Dequantization (`tfq6_dequant_matrix_f32`)
 
