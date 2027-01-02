@@ -1,7 +1,7 @@
 # TFQ Open Binary Format Specification (`TFP6`)
 
 **Status:** Normative Specification (Format Version `6`)  
-**Scope:** Self-contained, zero-LUT, engine-agnostic wire specification for **TFQ** (`TFP6`) quantized checkpoints (`*.tffp6` dense shards and `moe_L{ll}.tffp6` MoE shards), covering all **10 half-bit rates (`1.5–6.0 bpw`)**, per-128-row-block mixed precision (`FLAG_PER_ROWBLK_RATE`), equilibrated `su`/`sv` vectors (`FLAG_HAS_SU`, `FLAG_HAS_SV`), and normative **`A16` (FP16/BF16)** and **`A8` (`FLAG_A8_HADAMARD`, exact INT8)** execution math.  
+**Scope:** Self-contained, zero-LUT, engine-agnostic wire specification for **TFQ** (`TFP6`) quantized checkpoints (`*.tffp6` dense shards and `moe_L{ll}.tffp6` MoE shards), covering all **10 half-bit rates (`1.5–6.0 bpw`)**, per-128-row-block mixed precision (`FLAG_PER_ROWBLK_RATE`), equilibrated `su`/`sv` vectors (`FLAG_HAS_SU`, `FLAG_HAS_SV`), and normative execution math: **`A16`** with the rotated input unrounded or rounded once to `binary16`, and **`A8` (`FLAG_A8_HADAMARD`, exact INT8)**.  
 **Verification:** Run `python3 check_spec_tfp6.py FORMAT_TFP6.md` and `python3 check_spec_tfp6.py --plant-fault FORMAT_TFP6.md` to extract, compile, and verify the embedded ISO C99 reference implementation and test vectors.
 
 ---
@@ -217,6 +217,22 @@ Equivalently per weight: $w_{\text{i8}} = a \cdot (s - 30) + b \cdot (2f - (2^{f
 
 ## 5. Super-Block Dequantization, Normative `A16` & Normative `A8` GEMM Math
 
+### 5.0 What This Format Defines
+
+**Weights.** Every reader MUST decode the same `W_i8`, scales, `su` and `sv` from a file, and so the same matrix $W$ (§5.1).
+
+**Three products of that matrix**, each given by a `float64` program in §7:
+
+| Product | Rotated input $X_{\text{rot}}$ | Section |
+| --- | --- | --- |
+| `A16`, FP32-turned | as computed: `float64` in the program, `binary32` or wider in an engine | §5.2.1 |
+| `A16`, FP16-turned | rounded once to `binary16` | §5.2.2 |
+| `A8`, for files with `FLAG_A8_HADAMARD` | quantized to `int8` per 128-element group | §5.3 |
+
+Both `A16` products take floating-point activations, and a file does not choose between them. An engine SHOULD say which product each of its kernels computes, and its error is measured against that product's program.
+
+**TensorFold's rule is the two `A16` products**, with the rotated input in `binary32` or in `binary16`. It refuses INT8 activations, also where a file carries `FLAG_A8_HADAMARD`. The flag names §5.3 as the product a file was made for and does not change how the weights decode, so the rule there is to open such a file and run it by an `A16` product. Another engine MAY serve `A8`, but only for a file that carries the flag.
+
 ### 5.1 Matrix Dequantization (`tfq6_dequant_matrix_f32`)
 
 For each super-block `(br, bc)` (`br ∈ [0..R/128 - 1]`, `bc ∈ [0..C/128 - 1]`) with rate `r2` and `S_blk = f16_to_f64(scales[sc_off + br * nbc + bc])`:
@@ -230,7 +246,9 @@ For each super-block `(br, bc)` (`br ∈ [0..R/128 - 1]`, `bc ∈ [0..C/128 - 1]
    $$W = \operatorname{diag}(s_v)\, H_{128}\, \bigl(S_{\text{blk}} \cdot \operatorname{unit}(r_2) \cdot W_{\text{i8}}\bigr)\, H_{128}^T\, \operatorname{diag}(s_u)$$
 4. Crop to `[eff_R, eff_C]` (`eff_R = orig_R ? orig_R : R`, `eff_C = orig_C ? orig_C : C`).
 
-### 5.2 Normative `A16` (Unquantized Activation) Reference GEMM (`tfq6_gemm_a16_ref`)
+### 5.2 Normative `A16` (Unquantized Activation) Reference GEMMs (`tfq6_gemm_a16_ref`)
+
+#### 5.2.1 FP32-Turned Inputs (`x_rot_f16 = false`)
 
 For input activations $X \in \mathbb{R}^{M \times \text{orig\_C}}$ (zero-padded to $[M, C]$):
 1. For each row $m$ and column block $bc$: multiply $X[m, bc \cdot 128 : +128]$ elementwise by `su` (if `FLAG_HAS_SU`) and apply orthonormal 1D `FWHT-128` $\rightarrow X_{\text{rot}}[m, bc \cdot 128 : +128]$.
@@ -238,9 +256,15 @@ For input activations $X \in \mathbb{R}^{M \times \text{orig\_C}}$ (zero-padded 
    $$Y_{\text{rot}}[m, br \cdot 128 + r] = \sum_{bc=0}^{nbc-1} \bigl(S_{\text{blk}}[br, bc] \cdot \operatorname{unit}(r_{2,br})\bigr) \sum_{j=0}^{127} X_{\text{rot}}[m, bc \cdot 128 + j] \cdot w_{\text{i8}}[br \cdot 128 + r, bc \cdot 128 + j]$$
 3. Apply orthonormal 1D `FWHT-128` to each 128-element output block $Y_{\text{rot}}[m, br \cdot 128 : +128]$, multiply by `sv` (if `FLAG_HAS_SV`), and crop to $[M, \text{orig\_R}]$.
 
+#### 5.2.2 FP16-Turned Inputs (`x_rot_f16 = true`)
+
+The steps of §5.2.1, with one more between 1 and 2: each element of $X_{\text{rot}}$ is rounded **once**, from its `float64` value to IEEE-754 `binary16`, to nearest with ties to even. A result below $2^{-14}$ is a subnormal or zero, and no subnormal is flushed. A magnitude of `65520` or more would become an infinity, and that row then has no product, as with a NaN. The program gives none for an input that holds such a row. Steps 2 and 3 do not change.
+
+Rounding twice is not the same. $1 + 2^{-11} + 2^{-40}$ becomes $1 + 2^{-10}$ in one rounding, and $1$ when it passes through `binary32` first. An engine that rotates in `binary32` may so differ from this program in an element that lies next to a tie, and by more than one `binary16` step in an element that is small beside the rest of its group of 128. Both belong to the error of its rotation. The `binary16_rounding` vectors in `EXPECTED.json` hold this case, the ties, the subnormals and the largest finite values.
+
 ### 5.3 Normative `A8` (`FLAG_A8_HADAMARD`) INT8 Activation Reference GEMM (`tfq6_gemm_a8_ref`)
 
-When `FLAG_A8_HADAMARD` (`0x08`) is enabled, activations are quantized dynamically per 128-element Hadamard group to symmetric signed `int8 ∈ [-127, +127]`:
+This product is for files with `FLAG_A8_HADAMARD` (`0x08`). Activations are quantized dynamically per 128-element Hadamard group to symmetric signed `int8 ∈ [-127, +127]`:
 
 1. **Input equilibration & `FWHT-128`:** For each row $m \in [0..M-1]$ and 128-element column block $bc \in [0..nbc-1]$, compute $v_{\text{rot}} = H_{128} \bigl((X_{\text{pad}}[m] \odot s_u)[bc \cdot 128 : +128]\bigr)$.
 2. **Dynamic per-row-group symmetric INT8 quantization:**
@@ -485,6 +509,19 @@ static float f16_to_f32(uint16_t h) {
         out = sign | ((exp - 15u + 127u) << 23) | (mant << 13);
     }
     return u32_to_f32(out);
+}
+
+/* IEEE-754 binary64 -> binary16 in one rounding, to nearest with ties to even. */
+static uint16_t f64_to_f16(double x) {
+    uint32_t sign = signbit(x) ? 0x8000u : 0u;
+    double a = fabs(x);
+    if (isnan(x)) return (uint16_t)(sign | 0x7E00u);
+    if (a >= 65520.0) return (uint16_t)(sign | 0x7C00u);
+    if (a < ldexp(1.0, -14)) return (uint16_t)(sign | (uint32_t)rint(ldexp(a, 24))); /* subnormal, or up to 2^-14 */
+    int e = 0;
+    double f = frexp(a, &e); /* a = f * 2^e, f in [0.5, 1) */
+    uint32_t n = (uint32_t)rint(ldexp(f, 11)); /* 1024..2048: 2048 carries into the exponent */
+    return (uint16_t)(sign | (((uint32_t)(e + 14) << 10) + (n - 1024u)));
 }
 
 static bool valid_rate_x2(uint32_t r2) {
@@ -1035,7 +1072,7 @@ static bool tfq6_dequant_matrix_f32(
     return true;
 }
 
-/* ---- Normative A16 (Unquantized Activation) Rotated-Domain Reference GEMM ---- */
+/* ---- Normative A16 (Unquantized Activation) Rotated-Domain Reference GEMMs ---- */
 static bool tfq6_gemm_a16_ref(
     const Tfp6Shard *sh,
     const Tfp6Meta *m,
@@ -1043,6 +1080,8 @@ static bool tfq6_gemm_a16_ref(
     const uint64_t *rb_offs,
     const float *X_f32,
     uint32_t M,
+    bool x_rot_f16,   /* false: 5.2.1, FP32-turned; true: 5.2.2, FP16-turned */
+    bool *past_range, /* 5.2.2: set where a rotated input passes binary16's range, and there is no product */
     float *Y_out_f32
 ) {
     uint32_t nbr = m->R / 128u, nbc = m->C / 128u;
@@ -1085,6 +1124,16 @@ static bool tfq6_gemm_a16_ref(
                 v[j] = xv;
             }
             fwht128_1d(v);
+            if (x_rot_f16) {
+                for (uint32_t j = 0u; j < 128u; ++j) {
+                    uint16_t h = f64_to_f16(v[j]);
+                    if (!f16_is_finite(h)) {
+                        *past_range = true;
+                        free(su); free(sv); free(W_i8); free(X_rot); return false;
+                    }
+                    v[j] = (double)f16_to_f32(h);
+                }
+            }
             memcpy(X_rot + (size_t)row * m->C + c0, v, 128u * sizeof(double));
         }
     }
@@ -1354,7 +1403,7 @@ static int cmd_decode_shard(const char *shard_path, const char *dump_dir) {
 
 static int cmd_gemm_ref(
     const char *shard_path, const char *tname, const char *x_path, uint32_t M,
-    const char *dump_a16, const char *dump_a8
+    const char *dump_a16, const char *dump_a16_f16, const char *dump_a8
 ) {
     Tfp6Shard sh;
     if (!tfp6_open_and_validate(shard_path, &sh)) return 1;
@@ -1384,41 +1433,64 @@ static int cmd_gemm_ref(
     }
     float *X = (float *)malloc((size_t)M * (size_t)eff_C * sizeof(float));
     float *Y16 = (float *)malloc((size_t)M * (size_t)eff_R * sizeof(float));
+    float *Y16h = (float *)malloc((size_t)M * (size_t)eff_R * sizeof(float));
     float *Y8  = (float *)malloc((size_t)M * (size_t)eff_R * sizeof(float));
-    if (!X || !Y16 || !Y8) {
-        free(X); free(Y16); free(Y8); free(x_raw); free(rb_rates); free(rb_offs); tfp6_free_shard(&sh); return 1;
+    if (!X || !Y16 || !Y16h || !Y8) {
+        free(X); free(Y16); free(Y16h); free(Y8); free(x_raw); free(rb_rates); free(rb_offs); tfp6_free_shard(&sh); return 1;
     }
     for (size_t i = 0u; i < (size_t)M * eff_C; ++i) X[i] = read_f32_le(x_raw + i * 4u);
     free(x_raw);
 
-    bool ok16 = tfq6_gemm_a16_ref(&sh, m, rb_rates, rb_offs, X, M, Y16);
+    bool ok16 = tfq6_gemm_a16_ref(&sh, m, rb_rates, rb_offs, X, M, false, NULL, Y16);
+    bool past_range = false;
+    bool ok16h = tfq6_gemm_a16_ref(&sh, m, rb_rates, rb_offs, X, M, true, &past_range, Y16h);
     bool ok8  = tfq6_gemm_a8_ref(&sh, m, rb_rates, rb_offs, X, M, Y8);
-    if (!ok16 || !ok8) {
-        free(X); free(Y16); free(Y8); free(rb_rates); free(rb_offs); tfp6_free_shard(&sh); return 1;
+    if (past_range) fprintf(stderr, "no FP16-turned product: a rotated input passes binary16's range on '%s'\n", m->name);
+    if (!ok16 || !ok8 || (!ok16h && (!past_range || dump_a16_f16))) {
+        free(X); free(Y16); free(Y16h); free(Y8); free(rb_rates); free(rb_offs); tfp6_free_shard(&sh); return 1;
     }
     if (dump_a16 && !write_f32_file(dump_a16, Y16, (size_t)M * eff_R)) return 1;
+    if (dump_a16_f16 && !write_f32_file(dump_a16_f16, Y16h, (size_t)M * eff_R)) return 1;
     if (dump_a8  && !write_f32_file(dump_a8,  Y8,  (size_t)M * eff_R)) return 1;
 
     size_t n_out = (size_t)M * eff_R;
-    double l16 = 0.0, l8 = 0.0, dot = 0.0;
+    double l16 = 0.0, l16h = 0.0, l8 = 0.0, dot = 0.0;
     for (size_t i = 0u; i < n_out; ++i) {
         double a = (double)Y16[i], b = (double)Y8[i];
         l16 += a * a; l8 += b * b; dot += a * b;
+        if (ok16h) l16h += (double)Y16h[i] * (double)Y16h[i];
     }
     double cos_sim = (l16 > 0.0 && l8 > 0.0) ? (dot / sqrt(l16 * l8)) : 0.0;
     uint64_t h16 = hash_f32_le(Y16, n_out);
+    char f16_fields[96] = "\"a16_f16_xxh64\":null,\"a16_f16_l2_f64\":null,"; /* an input past binary16's range */
+    if (ok16h) {
+        snprintf(f16_fields, sizeof(f16_fields), "\"a16_f16_xxh64\":\"0x%016llx\",\"a16_f16_l2_f64\":%.17g,",
+                 (unsigned long long)hash_f32_le(Y16h, n_out), sqrt(l16h));
+    }
     uint64_t h8  = hash_f32_le(Y8,  n_out);
 
     printf("{\"tensor\":");
     print_json_escaped(tname);
     printf(",\"M\":%u,\"orig_R\":%u,\"orig_C\":%u,"
            "\"a16_xxh64\":\"0x%016llx\",\"a8_xxh64\":\"0x%016llx\","
-           "\"a16_l2_f64\":%.17g,\"a8_l2_f64\":%.17g,\"a8_vs_a16_cos\":%.12f}\n",
+           "\"a16_l2_f64\":%.17g,%s\"a8_l2_f64\":%.17g,\"a8_vs_a16_cos\":%.12f}\n",
            M, eff_R, eff_C, (unsigned long long)h16, (unsigned long long)h8,
-           sqrt(l16), sqrt(l8), cos_sim);
+           sqrt(l16), f16_fields, sqrt(l8), cos_sim);
 
-    free(X); free(Y16); free(Y8); free(rb_rates); free(rb_offs);
+    free(X); free(Y16); free(Y16h); free(Y8); free(rb_rates); free(rb_offs);
     tfp6_free_shard(&sh);
+    return 0;
+}
+
+static int cmd_round_f16(int n, char **hex_f64) {
+    printf("[");
+    for (int i = 0; i < n; ++i) {
+        uint64_t u = (uint64_t)strtoull(hex_f64[i], NULL, 16);
+        double x = 0.0;
+        memcpy(&x, &u, sizeof(x));
+        printf("%s\"0x%04x\"", i ? "," : "", (unsigned)f64_to_f16(x));
+    }
+    printf("]\n");
     return 0;
 }
 
@@ -1435,19 +1507,22 @@ int main(int argc, char **argv) {
         return cmd_decode_shard(argv[2], dump_dir);
     }
     if (argc >= 6 && strcmp(argv[1], "--gemm-ref") == 0) {
-        const char *dump16 = NULL, *dump8 = NULL;
+        const char *dump16 = NULL, *dump16h = NULL, *dump8 = NULL;
         for (int i = 6; i + 1 < argc; ++i) {
             if (strcmp(argv[i], "--dump-a16") == 0) dump16 = argv[++i];
+            else if (strcmp(argv[i], "--dump-a16-f16") == 0) dump16h = argv[++i];
             else if (strcmp(argv[i], "--dump-a8") == 0) dump8 = argv[++i];
         }
-        return cmd_gemm_ref(argv[2], argv[3], argv[4], (uint32_t)strtoul(argv[5], NULL, 10), dump16, dump8);
+        return cmd_gemm_ref(argv[2], argv[3], argv[4], (uint32_t)strtoul(argv[5], NULL, 10), dump16, dump16h, dump8);
     }
+    if (argc >= 3 && strcmp(argv[1], "--round-f16") == 0) return cmd_round_f16(argc - 2, argv + 2);
     fprintf(stderr,
             "Usage:\n"
             "  %s --decode-tile <rate_x2> <hex_u32_words...>\n"
             "  %s --decode-shard <shard.tffp6> [--dump-dir DIR]\n"
-            "  %s --gemm-ref <shard.tffp6> <tensor> <x_f32.bin> <M> [--dump-a16 F] [--dump-a8 F]\n",
-            argv[0], argv[0], argv[0]);
+            "  %s --gemm-ref <shard.tffp6> <tensor> <x_f32.bin> <M> [--dump-a16 F] [--dump-a16-f16 F] [--dump-a8 F]\n"
+            "  %s --round-f16 <hex_f64_bits...>\n",
+            argv[0], argv[0], argv[0], argv[0]);
     return 2;
 }
 ```
@@ -1457,7 +1532,7 @@ int main(int argc, char **argv) {
 
 ## 8. Normative Embedded Test Vectors
 
-The JSON block below provides deterministic tile-level conformance vectors across all 10 rates (`rate_x2 = 3..12`, `1.5..6.0 bpw`). Full binary `.tffp6` shard fixtures (dense uniform 10-rate, mixed per-rowblk + `su`/`sv` + `FLAG_A8_HADAMARD`, MoE with shared `su_off` + shared experts) and `A16` / `A8` GEMM references live in `spec/tfp6_vectors/` and are verified to `0.00e+00` parity by `check_spec_tfp6.py`.
+The JSON block below provides deterministic tile-level conformance vectors across all 10 rates (`rate_x2 = 3..12`, `1.5..6.0 bpw`). Full binary `.tffp6` shard fixtures (dense uniform 10-rate, mixed per-rowblk + `su`/`sv` + `FLAG_A8_HADAMARD`, MoE with shared `su_off` + shared experts), both `A16` GEMM references, the `A8` one, and the rounding of §5.2.2 live in `spec/tfp6_vectors/` and are verified to `0.00e+00` parity by `check_spec_tfp6.py`.
 
 <!-- spec-vectors:begin -->
 ```json

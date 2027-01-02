@@ -13,7 +13,8 @@ and AMD ROCm/HIP:
     (MSB-first `kS_c in {6, 8}`) + `W_f = 8 * f_bits` planar byte-lane SWAR fine `u32` words.
   - 128x128 2D FWHT super-blocks (`8*tc8 + tr8` tile order), per-block `fp16` scale `S_blk`,
     optional `su`/`sv` equilibration (`FLAG_HAS_SU`, `FLAG_HAS_SV`), optional per-128-row-block
-    mixed rates (`FLAG_PER_ROWBLK_RATE`), and normative `A16` + `A8` (`FLAG_A8_HADAMARD`) GEMM.
+    mixed rates (`FLAG_PER_ROWBLK_RATE`), and normative `A16` (rotated
+    input unrounded, or rounded once to `binary16`) + `A8` (`FLAG_A8_HADAMARD`) GEMM.
 """
 from __future__ import annotations
 
@@ -487,8 +488,13 @@ def tfq6_gemm_a16_ref(
     rowblk_word_offs: Sequence[int],
     su_fp16: Optional[np.ndarray] = None,
     sv_fp16: Optional[np.ndarray] = None,
+    x_rot_f16: bool = False,
 ) -> np.ndarray:
-    """Normative A16 (FP16/BF16/FP32 unquantized-activation) reference GEMM: Y = X @ W^T in rotated domain."""
+    """Normative A16 (FP16/BF16/FP32 unquantized-activation) reference GEMM in the rotated domain.
+
+    `x_rot_f16=False` is FORMAT_TFP6.md 5.2.1 (FP32-turned): Y = X @ W^T. `True` is its 5.2.2 (FP16-turned): the same sums
+    over X_rot rounded once to binary16.
+    """
     X = np.asarray(X_f32, dtype=np.float32)
     M = X.shape[0]
     assert X.shape == (M, orig_C)
@@ -510,7 +516,13 @@ def tfq6_gemm_a16_ref(
                 if su is not None:
                     xv *= float(su[c])
                 v[j] = xv
-            X_rot[m, c0 : c0 + 128] = fwht128_vec_f64(v)
+            vr = fwht128_vec_f64(v)
+            if x_rot_f16:
+                with np.errstate(over="ignore"):
+                    vr = vr.astype(np.float16).astype(np.float64)
+                if not np.all(np.isfinite(vr)):
+                    raise ValueError("a rotated input passes binary16's range")
+            X_rot[m, c0 : c0 + 128] = vr
 
     # 2. Rotated-domain GEMM per 128x128 super-block
     Y = np.empty((M, orig_R), dtype=np.float32)
